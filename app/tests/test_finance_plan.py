@@ -11,7 +11,7 @@ def test_finance_plan_replaces_one_saved_plan_without_recording_cash_flows(clien
             {"name": "Annual subscription", "amount_pence": 22500, "frequency": "annual"},
         ],
         "allocations": [{
-            "platform": "Trading212 GIA", "amount_pence": 188300,
+            "platform": "Trading212 GIA", "amount_pence": 63300,
             "funds": [{"name": "Vanguard S&P 500", "amount_pence": 63300}],
         }],
     }
@@ -22,6 +22,54 @@ def test_finance_plan_replaces_one_saved_plan_without_recording_cash_flows(clien
     assert client.put("/finance-plan", json=changed).json() == changed
     assert client.get("/finance-plan").json() == changed
     assert client.get("/cashflow/movements").json() == []
+
+
+def test_existing_plan_reads_totals_from_funds_without_rewriting_saved_data(client, db, test_user_id):
+    from app.models import FinancePlan
+
+    old_plan = {"take_home_monthly_pence": 420000, "bills": [], "allocations": [{
+        "platform": "Trading212 GIA", "amount_pence": 188300,
+        "funds": [
+            {"name": "Invesco", "amount_pence": 70000},
+            {"name": "Vanguard", "amount_pence": 63300},
+            {"name": "Gold", "amount_pence": 45000},
+        ],
+    }]}
+    saved = FinancePlan(user_id=test_user_id, details=old_plan)
+    db.add(saved)
+    db.commit()
+    assert client.get("/finance-plan").json()["allocations"][0]["amount_pence"] == 178300
+    db.refresh(saved)
+    assert saved.details == old_plan
+
+
+def test_saves_derive_totals_after_fund_edits_additions_and_removals(client, test_user_id):
+    plan = {"allocations": [{"platform": "Trading212 GIA", "amount_pence": 188300, "funds": [
+        {"name": "Invesco", "amount_pence": 70000},
+        {"name": "Vanguard", "amount_pence": 63300},
+        {"name": "Gold", "amount_pence": 45000},
+    ]}]}
+    for expected in [178300, 188300, 118300, 0]:
+        saved = client.put("/finance-plan", json=plan)
+        assert saved.status_code == 200
+        assert saved.json()["allocations"][0]["amount_pence"] == expected
+        assert client.get("/finance-plan").json() == saved.json()
+        if expected == 178300:
+            plan["allocations"][0]["funds"].append({"name": "New fund", "amount_pence": 10000})
+        elif expected == 188300:
+            plan["allocations"][0]["funds"].pop(0)
+        else:
+            for fund in plan["allocations"][0]["funds"]:
+                fund["amount_pence"] = 0
+    assert client.get("/cashflow/movements").json() == []
+
+
+def test_platform_without_individual_investments_keeps_entered_amount(client, test_user_id):
+    plan = {"take_home_monthly_pence": 0, "bills": [], "allocations": [
+        {"platform": "Trading212 GIA", "amount_pence": 10000, "funds": []},
+    ]}
+    assert client.put("/finance-plan", json=plan).json() == plan
+    assert client.get("/finance-plan").json() == plan
 
 
 def test_planned_purchase_uses_exact_fund_and_account_without_changing_plan(client, test_user_id, monkeypatch):
