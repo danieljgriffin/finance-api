@@ -50,6 +50,12 @@ class FinancePlanAllocation(BaseModel):
     amount_pence: Pence
     funds: list[PlannedInvestment] = Field(default_factory=list, max_length=100)
 
+    @model_validator(mode="after")
+    def calculate_total(self):
+        if self.funds:
+            self.amount_pence = sum(fund.amount_pence for fund in self.funds)
+        return self
+
 
 class FinancePlanDetails(BaseModel):
     take_home_monthly_pence: Pence = 0
