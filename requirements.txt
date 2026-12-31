@@ -11,6 +11,8 @@ pytest==8.0.0
 requests==2.31.0
 yfinance>=0.2.48
 trafilatura==1.6.3
+# Render's Linux wheels use modern lxml, which ships the HTML cleaner separately.
+lxml_html_clean==0.4.3; platform_system != "Darwin"
 cryptography==42.0.0
 hdwallet>=2.2.1
 cachetools

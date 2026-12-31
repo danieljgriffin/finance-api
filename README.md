@@ -33,4 +33,6 @@ The [31 December 2026 SQL migration](migrations/20261231_worth.sql) adds two tab
 
 ## Tests
 
+On Linux use the complete requirements file. Trafilatura imports `lxml.html.clean`, a separate [distribution](https://pypi.org/project/lxml-html-clean/) with modern lxml. The macOS version of Trafilatura pins an older lxml, so a local import alone cannot verify the Linux dependency set. If Uvicorn exits before health checks, inspect the last traceback line in Render's deploy log.
+
 Use Python in the project virtual environment. From this directory run `python -m pytest app/tests -q`. The test fixture selects in-memory SQLite before importing the app, disables scheduling and sets synthetic credentials. Older root-level scripts include manual repairs and live calls. Do not run them as a test suite. A normal app startup can create tables, seed an owner and run scheduled synchronisation. Use an explicitly isolated database and disable the scheduler for experiments.
