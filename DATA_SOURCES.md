@@ -41,6 +41,35 @@ runtimes leave it off. Timestamps are stored in UTC. Calendar boundaries use
   year compares its January opening with today's value. The monthly table
   compares consecutive openings. Earlier years keep their original method.
 
+## Account balance comparisons
+
+`GET /net-worth/dashboard-summary` returns `platforms[]` with `value`,
+`month_change_amount`, `month_change_percent`, `year_change_amount` and
+`year_change_percent`. Amounts are in GBP. An account's value includes its
+broker cash. Subtract its opening balance, then divide that difference by the
+opening balance and multiply by 100 for percentage growth. Deposits, withdrawals
+and internal transfers all affect the receiving or sending account balance.
+Only `portfolio_performance` measures investment returns after funding.
+
+- Use the UK month's first day and 1 January as separate comparison dates.
+  Through 2026, the openings are the corresponding saved tracker rows.
+  From 2027 they share the validated closes used by portfolio returns.
+- Check `month_change_available` and `year_change_available` independently.
+  A missing or rejected annual opening yields null annual fields on each row.
+  The existing month amount may default to zero when the month is unavailable.
+  Hide it in that case. Old monthly rates retain the pre-2027 zero fallback.
+- An account absent from an otherwise populated opening is treated as new.
+  Zero or new accounts show their change in pounds without a yearly growth rate.
+  A positive opening followed by a zero balance is a full loss of account value,
+  which can simply mean the balance moved elsewhere. Account names identify
+  rows. A rename cannot be distinguished from a new account in this view.
+- Dashboard reads combine positions and cash via a user-scoped `UNION ALL`.
+  This avoids repeating cash for accounts with multiple holdings. Openings and
+  returns share one query for historical observations and one for dated flows.
+  With valid openings, the dashboard uses three reads from 2027, or four
+  through 2026 including the annual totals. A missing legacy tracker row can
+  add a fallback lookup for legacy returns. See the [account tests](app/tests/test_account_changes.py).
+
 ## Return calculation
 
 Both current periods use dated `PortfolioCashFlow` entries and the same daily
@@ -90,7 +119,7 @@ and monthly records have separate storage.
 - The sole bank asset is platform_cash for Cash. The allocation under users.preferences.worth_cash_v1 starts unconfirmed. Confirm the split against the actual total. Savings rates, end dates and planned contributions are reminders. A switch or internal bank transfer does not add an asset.
 - InvestEngine ISA and HL order cash equals awaiting shares plus other broker cash. Only the combined balance in platform_cash enters valuation. The marker in worth_order_cash_v1 is in pence. Update shares and reduce the awaiting portion when filled, preserving actual residual cash. These are two separate edits. Partial orders retain the unfilled amount. Unsettled transfers need manual reconciliation.
 - Bank and order writes lock the owner and verify revision and expected total. Keep unrelated preferences intact. Only a positive waiting marker blocks legacy broker-cash replacement. The annual percentage target is worth_return_target_percent, default 10. Dated pound goals remain in goals. The dial colours only the earned portion above target red.
-- Net worth change equals closing less opening net worth. Investment result in pounds plus other net change equals net worth change. Other net change is the residual, including spending, savings, bank interest and manual adjustments. It cannot identify the source of cash. Account rows show monthly balance changes including flows.
+- Net worth change equals closing less opening net worth. Investment result in pounds plus other net change equals net worth change. Other net change is the residual, including spending, savings, bank interest and manual adjustments. It cannot identify the source of cash. Account rows show monthly and annual balance changes including flows.
 - Example with synthetic amounts. Start with £1,000, gain £100, then deposit £1,000 on a flat day. The balance rises £1,100 and the investment result is £100. Daily factors are 1.10 and 1.00, so the return is 10%. Dividing the gain by all capital including the later deposit would show 5%. Cash already inside a broker is never a second contribution.
 - Widget windows end at the latest intraday observation. Same-day manual balances can be newer. After midnight rely on the saved breakdown until the first refresh. Stale or partial valuations carry warnings. A suspected unmatched flow withholds current results. This is a heuristic, so still check statements. Widget windows crossing 2026 can use reconciled historical observations as estimates without rewriting reports. Use the labelled previous seven days when the current window is unavailable.
 

@@ -1,3 +1,4 @@
+from sqlalchemy import literal, select
 from sqlalchemy.orm import Session
 from app.models import (
     MonthlyFinancialRecord,
@@ -5,9 +6,9 @@ from app.models import (
     DailyNetWorthSnapshot,
     PortfolioCashFlow,
     IncomeData,
+    Investment,
     PlatformCash,
 )
-from app.services.holdings_service import HoldingsService
 from app.utils.portfolio import is_standalone_cash_platform
 from datetime import datetime, timedelta, date
 from typing import Dict, Any, List, Optional
@@ -22,38 +23,29 @@ class NetWorthService:
     def __init__(self, db: Session, user_id: int):
         self.db = db
         self.user_id = user_id
-        self.holdings_service = HoldingsService(db, user_id)
 
     def calculate_platform_totals(self) -> Dict[str, float]:
-        """Calculate total value for each platform - SINGLE SOURCE OF TRUTH"""
-        investments_data = self.holdings_service.get_investments_by_platform()
-        
-        cash = dict(self.db.query(PlatformCash.platform, PlatformCash.cash_balance).filter(
-            PlatformCash.user_id == self.user_id
-        ).all())
-        platform_totals = {}
-        
-        for platform, investments in investments_data.items():
-            if platform.endswith('_cash'):
-                continue  # Skip cash keys
-                
-            platform_total = 0.0
-            
-            # Calculate investment values (skip for Cash platform since it has no investments)
-            if platform != 'Cash':
-                platform_total = sum(
-                    (inv.get('holdings', 0) or 0) * (inv.get('current_price', 0) or 0)
-                    for inv in investments
-                )
-            
-            # Add cash balance for this platform
-            platform_total += cash.get(platform) or 0.0
-            
-            # A known zero after the last withdrawal is different from no data.
-            if platform_total != 0 or platform in cash or investments:
-                platform_totals[platform] = platform_total
-        
-        return platform_totals
+        """Read holdings and cash from one statement-level database snapshot.
+
+        UNION ALL avoids multiplying cash by the holding count and includes
+        accounts with only cash. Keep the existing per-position GBP arithmetic.
+        """
+        rows = select(
+            Investment.platform, literal(False), Investment.holdings, Investment.current_price,
+        ).where(Investment.user_id == self.user_id).union_all(select(
+            PlatformCash.platform, literal(True), PlatformCash.cash_balance, literal(1.0),
+        ).where(PlatformCash.user_id == self.user_id))
+        totals = {}
+        cash = {}
+        for name, is_cash, quantity, price in self.db.execute(rows):
+            if name.endswith('_cash'):
+                continue
+            totals.setdefault(name, 0.0)
+            if is_cash:
+                cash[name] = quantity or 0.0
+            elif name != 'Cash':
+                totals[name] += (quantity or 0.0) * (price or 0.0)
+        return {name: value + cash.get(name, 0.0) for name, value in totals.items()}
 
     def calculate_current_net_worth(self) -> float:
         """Calculate current net worth by summing all platform totals"""
@@ -78,12 +70,8 @@ class NetWorthService:
                 continue
         return total
 
-    def _get_period_start_portfolio_value(self, period_start: date) -> float:
-        """Resolve a deterministic period baseline from permanent records first."""
-        monthly_record = self.db.query(MonthlyFinancialRecord).filter(
-            MonthlyFinancialRecord.user_id == self.user_id,
-            MonthlyFinancialRecord.period_date == period_start,
-        ).first()
+    def _legacy_start_value(self, period_start: date, monthly_record: Optional[MonthlyFinancialRecord]) -> float:
+        """Only legacy returns may fall back to a nearby snapshot."""
         if monthly_record:
             return self._portfolio_value_from_breakdown(
                 monthly_record.details,
@@ -101,14 +89,15 @@ class NetWorthService:
             )
         return 0.0
 
-    def _sum_performance_flows(self, flow_type: str, start: date, end: date) -> float:
-        events = self.db.query(PortfolioCashFlow).filter(
+    def _period_flows(self, start: date, end: date) -> List[CashFlow]:
+        events = self.db.query(
+            PortfolioCashFlow.effective_date, PortfolioCashFlow.amount, PortfolioCashFlow.flow_type,
+        ).filter(
             PortfolioCashFlow.user_id == self.user_id,
-            PortfolioCashFlow.flow_type == flow_type,
-            PortfolioCashFlow.effective_date >= start,
-            PortfolioCashFlow.effective_date <= end,
-        ).all()
-        return sum(float(event.amount or 0.0) for event in events)
+            PortfolioCashFlow.effective_date.between(start, end),
+            PortfolioCashFlow.flow_type.in_(("contribution", "withdrawal")),
+        )
+        return [CashFlow(*event) for event in events]
 
     @staticmethod
     def _performance_period(
@@ -135,50 +124,46 @@ class NetWorthService:
         today: Optional[date] = None,
     ) -> Dict[str, Dict[str, Any]]:
         """Use dated activity for both periods from the UK 2027 cutover."""
-        today = today or reporting_day()
-        month_start = date(today.year, today.month, 1)
-        year_start = date(today.year, 1, 1)
         totals = platform_totals if platform_totals is not None else self.calculate_platform_totals()
+        _, performance = self._period_reports(today or reporting_day(), totals)
+        return performance
+
+    def _period_reports(self, today, totals):
+        """Share the same opening rows for account changes and portfolio returns."""
+        starts = {"month": today.replace(day=1), "year": today.replace(month=1, day=1)}
+        flows = self._period_flows(starts["year"], today)
         if today >= FORWARD_START:
-            return self._daily_performance(today, year_start, month_start, totals)
+            return self._daily_performance(today, starts, totals, flows)
 
-        # Preserve the pre-cutover calculation for legacy annual totals.
-        current_value = self._portfolio_value_from_breakdown(totals)
-
-        month_contributions = self._sum_performance_flows(
-            'contribution', month_start, today
+        # Legacy account openings are saved monthly records. Keep the old
+        # annual investment rollup and the fallback only for investment return.
+        rows = self.db.query(MonthlyFinancialRecord).filter(
+            MonthlyFinancialRecord.user_id == self.user_id,
+            MonthlyFinancialRecord.period_date.in_(tuple(starts.values())),
         )
-        month_withdrawals = self._sum_performance_flows(
-            'withdrawal', month_start, today
-        )
-
+        records = {row.period_date: row for row in rows}
+        openings = {key: records.get(day) for key, day in starts.items()}
         annual_income = self.db.query(IncomeData).filter(
-            IncomeData.user_id == self.user_id,
-            IncomeData.year == str(today.year),
+            IncomeData.user_id == self.user_id, IncomeData.year == str(today.year),
         ).first()
-        year_contributions = float(annual_income.investment or 0.0) if annual_income else 0.0
-        year_withdrawals = self._sum_performance_flows(
-            'withdrawal', year_start, today
-        )
-
-        legacy = {
-            "month": self._performance_period(
-                self._get_period_start_portfolio_value(month_start),
-                current_value,
-                month_contributions,
-                month_withdrawals,
-            ),
-            "year": self._performance_period(
-                self._get_period_start_portfolio_value(year_start),
-                current_value,
-                year_contributions,
-                year_withdrawals,
-            ),
-        }
-
-        for result in legacy.values():
+        current_value = self._portfolio_value_from_breakdown(totals)
+        performance = {}
+        for key, start in starts.items():
+            if key == "year":
+                contributions = float(annual_income.investment or 0.0) if annual_income else 0.0
+            else:
+                contributions = sum(
+                    flow.amount for flow in flows if flow.flow_type == "contribution" and flow.day >= start
+                )
+            withdrawals = sum(
+                flow.amount for flow in flows if flow.flow_type == "withdrawal" and flow.day >= start
+            )
+            result = self._performance_period(
+                self._legacy_start_value(start, openings[key]), current_value, contributions, withdrawals,
+            )
             result.update(status="estimated", reasons=["legacy_annual_totals"])
-        return legacy
+            performance[key] = result
+        return openings, performance
 
     @staticmethod
     def _close_value(row: DailyNetWorthSnapshot) -> Optional[float]:
@@ -197,30 +182,36 @@ class NetWorthService:
                 return row.snapshot_date
         return None
 
-    def _daily_performance(self, today, year_start, month_start, totals):
+    def _opening_from_close(self, row: DailyNetWorthSnapshot) -> MonthlyFinancialRecord:
+        """Project an already validated daily close, without writing anything."""
+        return MonthlyFinancialRecord(
+            user_id=self.user_id, period_date=row.snapshot_date + ONE_DAY,
+            net_worth=row.total_amount, details=row.assets_breakdown,
+        )
+
+    def _daily_performance(self, today, starts, totals, flows):
         rows = self.db.query(DailyNetWorthSnapshot).filter(
             DailyNetWorthSnapshot.user_id == self.user_id,
-            DailyNetWorthSnapshot.snapshot_date >= year_start - ONE_DAY,
+            DailyNetWorthSnapshot.snapshot_date >= starts["year"] - ONE_DAY,
             DailyNetWorthSnapshot.snapshot_date < today,
-        ).all()
-        closes = {row.snapshot_date: Valuation(row.snapshot_date, self._close_value(row))
-                  for row in rows}
+        )
+        closes = {}
+        by_date = {}
+        for row in rows:
+            day = row.snapshot_date
+            value = self._close_value(row)
+            closes[day] = Valuation(day, value)
+            if value is not None and day + ONE_DAY in starts.values():
+                by_date[day + ONE_DAY] = self._opening_from_close(row)
+        openings = {key: by_date.get(day) for key, day in starts.items()}
         closes[today] = Valuation(today, portfolio_value(totals))
-        events = self.db.query(
-            PortfolioCashFlow.effective_date, PortfolioCashFlow.amount, PortfolioCashFlow.flow_type,
-        ).filter(
-            PortfolioCashFlow.user_id == self.user_id,
-            PortfolioCashFlow.effective_date.between(year_start, today),
-            PortfolioCashFlow.flow_type.in_(("contribution", "withdrawal")),
-        ).all()
-        flows = [CashFlow(*event) for event in events]
-
-        return {
+        performance = {
             key: calculate_period_return(
-                start, today, closes.get(start - timedelta(days=1)), closes.values(), flows,
+                start, today, closes.get(start - ONE_DAY), closes.values(), flows,
             )
-            for key, start in (("month", month_start), ("year", year_start))
+            for key, start in starts.items()
         }
+        return openings, performance
 
     def _monthly_records(
         self, start: date = date.min, end: Optional[date] = None,
@@ -253,10 +244,7 @@ class NetWorthService:
             ).order_by(DailyNetWorthSnapshot.snapshot_date.asc()).all()
             for row in rows:
                 if self._close_value(row) is not None:
-                    records.append(MonthlyFinancialRecord(
-                        user_id=self.user_id, period_date=row.snapshot_date + ONE_DAY,
-                        net_worth=row.total_amount, details=row.assets_breakdown,
-                    ))
+                    records.append(self._opening_from_close(row))
         return records
 
     def _monthly_history(self, start: date = date.min, end: Optional[date] = None) -> List[Dict[str, Any]]:
@@ -305,40 +293,51 @@ class NetWorthService:
             self.db.flush()
         return opening
 
+    @staticmethod
+    def _account_change(opening, platform, current):
+        if not opening or not isinstance(opening.details, dict) or not opening.details:
+            return None, None
+        details = opening.details
+        if platform not in details and is_standalone_cash_platform(platform):
+            # Some legacy rows recorded the standalone Cash label in a different case.
+            prior = next((v for k, v in details.items() if is_standalone_cash_platform(k)), 0.0)
+        else:
+            prior = details.get(platform, 0.0)
+        if not isinstance(prior, (int, float)) or isinstance(prior, bool):
+            return None, None
+        amount = current - prior
+        return amount, (amount / prior * 100 if prior > 0 else None)
+
     def get_dashboard_summary(self) -> Dict[str, Any]:
         """
         Get summary for the home page:
         - Total Net Worth
         - This Month Change (vs start of month)
         - This Year Change (vs start of year)
-        - Platform Breakdown with Monthly Change
+        - Platform breakdown with monthly and annual balance changes
         """
         current_date = reporting_day()
-        current_month_start = date(current_date.year, current_date.month, 1)
-        current_year_start = date(current_date.year, 1, 1)
         
-        # 1. Current Net Worth & Platform Totals
+        # Current net worth and platform totals
         platform_totals = self.calculate_platform_totals()
         total_networth = sum(platform_totals.values())
         
-        month_start_record = self.monthly_opening(current_month_start)
-        year_start_record = (month_start_record if current_year_start == current_month_start
-                             else self.monthly_opening(current_year_start))
+        openings, performance = self._period_reports(current_date, platform_totals)
+        month_start_record = openings["month"]
+        year_start_record = openings["year"]
 
-        # 3. Calculate Month Change
+        # Month change
         month_change_amount = 0.0
         # A known zero opening supports a pound change but has no growth rate.
         month_change_percent = None if current_date >= FORWARD_START else 0.0
-        month_start_platform_data = {}
         
         if month_start_record:
             month_start_total = month_start_record.net_worth
-            month_start_platform_data = month_start_record.details or {}
             month_change_amount = total_networth - month_start_total
             if month_start_total > 0:
                 month_change_percent = (month_change_amount / month_start_total) * 100
         
-        # 4. Calculate Year Change
+        # Year change
         year_change_amount = 0.0
         year_change_percent = None if current_date >= FORWARD_START else 0.0
         
@@ -348,21 +347,21 @@ class NetWorthService:
             if year_start_total > 0:
                 year_change_percent = (year_change_amount / year_start_total) * 100
                 
-        # 5. Calculate Platform Monthly Changes
+        # Account balance changes include cash flows. A newly opened account
+        # has a pound change but cannot have a rate against a zero baseline.
         platforms_summary = []
         for platform, value in platform_totals.items():
-            prev_value = month_start_platform_data.get(platform, 0.0)
-            change = value - prev_value if month_start_record else 0.0
-            percent = (change / prev_value * 100) if prev_value > 0 else (
-                None if current_date >= FORWARD_START else 0.0
-            )
-            
-            platforms_summary.append({
-                "platform": platform,
-                "value": value,
-                "month_change_amount": change,
-                "month_change_percent": percent
-            })
+            account = {"platform": platform, "value": value}
+            for key, opening in openings.items():
+                amount, rate = self._account_change(opening, platform, value)
+                if key == "month":  # Preserve the existing monthly API defaults.
+                    if amount is None:
+                        amount = 0.0
+                    if rate is None and current_date < FORWARD_START:
+                        rate = 0.0
+                account[f"{key}_change_amount"] = amount
+                account[f"{key}_change_percent"] = rate
+            platforms_summary.append(account)
 
         platforms_summary.sort(key=lambda item: (
             is_standalone_cash_platform(item["platform"]),
@@ -384,7 +383,7 @@ class NetWorthService:
             "platforms": platforms_summary,
             "month_change_available": month_start_record is not None,
             "year_change_available": year_start_record is not None,
-            "portfolio_performance": self.get_portfolio_performance(platform_totals, current_date),
+            "portfolio_performance": performance,
         }
 
     def get_monthly_tracker_data(self) -> List[Dict[str, Any]]:
