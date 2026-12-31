@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.database import get_db
 from app.dependencies import get_current_user_id
-from app.models import FinancePlan
+from app.models import FinancePlan, PlannedPurchaseReceipt
 from app.schemas import Investment, InvestmentCreate
 from app.services.holdings_service import HoldingsService
 from app.utils.price_fetcher import PriceFetcher
@@ -98,6 +98,8 @@ def save_plan(
 
 
 class PlannedPurchase(BaseModel):
+    # Optional during the transition so installed clients can still submit.
+    entry_key: Optional[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]] = None
     platform: Platform
     symbol: Symbol
     holdings: float = Field(gt=0, allow_inf_nan=False)
@@ -110,6 +112,20 @@ def record_purchase(
     db: Session = Depends(get_db),
     user_id: int = Depends(get_current_user_id),
 ):
+    def previous_result():
+        if not purchase.entry_key:
+            return None
+        receipt = db.get(PlannedPurchaseReceipt, (user_id, purchase.entry_key))
+        if receipt is None:
+            return None
+        if receipt.purchase != purchase.model_dump():
+            raise HTTPException(status_code=409, detail="This purchase ID was already used with different details.")
+        return receipt.result
+
+    saved_result = previous_result()
+    if saved_result is not None:
+        return saved_result
+
     saved = db.get(FinancePlan, user_id)
     plan = FinancePlanDetails.model_validate(saved.details) if saved else FinancePlanDetails()
     fund = next((
@@ -131,7 +147,7 @@ def record_purchase(
             purchase.symbol, use_previous_close=purchase.platform == "InvestEngine ISA",
         )
 
-    return service.add_investment(purchase.platform, InvestmentCreate(
+    investment = InvestmentCreate(
         platform=purchase.platform,
         name=fund.name,
         symbol=purchase.symbol,
@@ -139,4 +155,21 @@ def record_purchase(
         amount_spent=purchase.amount_spent,
         average_buy_price=cost_per_unit,
         current_price=price if price and isfinite(price) and price > 0 else cost_per_unit,
-    ), match_symbol=True)
+    )
+    try:
+        holding = service.add_investment(purchase.platform, investment, match_symbol=True, commit=False)
+        result = Investment.model_validate(holding).model_dump(mode="json")
+        if purchase.entry_key:
+            db.add(PlannedPurchaseReceipt(
+                user_id=user_id, entry_key=purchase.entry_key,
+                purchase=purchase.model_dump(), result=result,
+            ))
+        db.commit()
+        return result
+    except IntegrityError:
+        # A concurrent retry lost the unique-key race. Roll back its holding too.
+        db.rollback()
+        saved_result = previous_result()
+        if saved_result is not None:
+            return saved_result
+        raise

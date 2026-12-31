@@ -5,6 +5,10 @@ import pytest
 # Postgres, create scheduler.log, or start the network scheduler.
 os.environ["DATABASE_URL"] = "sqlite:///:memory:"
 os.environ["ENVIRONMENT"] = "testing"
+os.environ["API_TOKEN"] = os.environ["PERSONAL_API_TOKEN"] = "isolated-test-token"
+os.environ["SECRET_KEY"] = "isolated-test-key"
+os.environ.pop("RENDER", None)
+os.environ.pop("RENDER_GIT_COMMIT", None)
 os.environ["ENABLE_SCHEDULER"] = "false"
 os.environ["ENABLE_REMOTE_DATA"] = "false"
 from sqlalchemy import create_engine

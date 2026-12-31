@@ -15,8 +15,11 @@ from app.models import (
 
 
 @pytest.fixture
-def performance_data(db, test_user_id):
-    today = date.today()
+def performance_data(db, test_user_id, monkeypatch):
+    # These fixtures exercise the legacy annual-total method even after cutover.
+    today = date(2026, 12, 15)
+    monkeypatch.setattr("app.routers.cashflow.reporting_day", lambda: today)
+    monkeypatch.setattr("app.services.net_worth_service.reporting_day", lambda: today)
     month_start = date(today.year, today.month, 1)
     year_start = date(today.year, 1, 1)
 

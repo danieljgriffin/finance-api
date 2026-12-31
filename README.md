@@ -1,61 +1,36 @@
-# Finance API
+# WORTH · production API
 
-Backend API for the Personal Finance Tracker, built with FastAPI and SQLAlchemy.
+This is a personal, single-owner FastAPI service. The Next.js web app authenticates the browser and proxies requests to this service. The iPhone presents that web app with native navigation and widgets. The API alone reads and writes the Neon Postgres database. [Reporting rules](DATA_SOURCES.md) describe the money calculations.
 
-## Features
-*   **Multi-Tenancy**: User-scoped data access.
-*   **Net Worth Tracking**: Real-time calculation and historical snapshots.
-*   **Holdings Management**: Track investments across multiple platforms.
-*   **Goals**: Set and track financial goals.
-*   **Cashflow**: Track income, expenses, and monthly commitments.
-*   **Analytics**: Historical data capture and timeseries graphs.
+## First checks
 
-## Tech Stack
-*   **Framework**: FastAPI
-*   **Database**: PostgreSQL (Neon)
-*   **ORM**: SQLAlchemy
-*   **Deployment**: Render
+1. Compare the deployed GitHub revision with the eight characters returned by `GET /health`. This public route checks the process only. The web app exposes its own revision on the sign-in response in `X-Worth-Release`.
+2. With owner authentication, examine `GET /scheduler/status`. Check the latest run, status, failed symbols, stale count, last successful quote update and last valid daily close. A restart resets these process-local fields. Wait for the next five-minute cycle. A partial run can still update some accounts.
+3. Compare `/net-worth/dashboard-summary`, `/holdings/portfolio`, `/banks`, `/holdings/order-cash` and `/net-worth/widget`. The widget portfolio excludes the bank aggregate. The portfolio endpoint's overall total includes it. Manual orders must appear once and only once.
+4. For a missing return, inspect each period's reasons and the preceding close. Check timestamps in UK time, per-account values, the sum against the total and dated flows. A missing return can coexist with a known pound result. Never create a closing value from a later quote.
+5. A 401 at the browser proxy usually needs web sign-in. For an authenticated request rejected upstream, compare Render's API token configuration across services without logging it. A 409 on a balance means reload before submitting again. Check existing Activity entries before retrying a submission.
 
-## Local Development
+## Source map
 
-1.  **Clone the repo**
-    ```bash
-    git clone <repo-url>
-    cd finance-api
-    ```
+| Path | Responsibility |
+| --- | --- |
+| [app/main.py](app/main.py), [dependencies](app/dependencies.py) | Startup, authentication, single owner scope, scheduler, health. |
+| [models](app/models.py), [database](app/database.py) | SQLAlchemy tables and request-scoped sessions. |
+| [cashflow](app/routers/cashflow.py) | Pay, funding, withdrawals, transfers, corrections, rollups and legacy history. |
+| [banks](app/routers/banks.py), [order cash](app/routers/order_cash.py), [owner locks](app/services/user_state.py) | Combined bank balance, manual account allocation, pending orders and write coordination. |
+| [holdings](app/services/holdings_service.py), [Trading 212](app/services/trading212_service.py), [quotes](app/utils/price_fetcher.py), [wallets](app/services/crypto_service.py) | Ingestion, validation and open cost basis. |
+| [analytics](app/services/analytics_service.py), [UK clock](app/utils/reporting.py) | Intraday retention, validated daily closes and monthly openings. |
+| [net worth](app/services/net_worth_service.py), [returns](app/services/portfolio_returns.py), [widgets](app/services/widget_service.py) | Valuation and reporting from the same records. |
+| [goals](app/routers/goals.py), [finance plan](app/routers/finance_plan.py), [monthly plans](app/routers/monthly_plan.py) | Dated pound goals, annual return target, planned spending, investment allocations and linked purchase receipts. |
 
-2.  **Install dependencies**
-    ```bash
-    python -m venv venv
-    source venv/bin/activate  # On Windows: venv\Scripts\activate
-    pip install -r requirements.txt
-    ```
+## Deployment and recovery
 
-3.  **Environment Variables**
-    Create a `.env` file:
-    ```
-    DATABASE_URL=postgresql://user:password@host/dbname
-    SECRET_KEY=your-secret-key
-    ```
+The production service is `finance-api-snqw.onrender.com`. Use the connected GitHub main branch. Build with `pip install -r requirements.txt`. Run one Uvicorn worker with `uvicorn app.main:app --host 0.0.0.0 --port $PORT`. Each process runs its own scheduler. Keep one active scheduler and a service that stays awake through the UK close.
 
-4.  **Run the server**
-    ```bash
-    uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
-    ```
-    Access docs at `http://localhost:8000/docs`.
+Keep `DATABASE_URL`, `SECRET_KEY` and `PERSONAL_API_TOKEN` in private service configuration. The web service needs the matching API token and its own separate web password. Changing the encryption secret without migrating existing Trading 212 credentials breaks their decryption. Use a production environment and leave `ENABLE_SCHEDULER` enabled. Never publish a .env file, personal snapshot, scheduler log, key, cookie, user preferences dump or device configuration.
 
-## Deployment (Render)
+The [31 December 2026 SQL migration](migrations/20261231_worth.sql) adds two tables. Test on a temporary branch first. The API also uses create_all for absent tables. It cannot repair incompatible columns. Deploy schema, API, web, then phone. Confirm the live commit, authentication, scheduler and connections after each release. For rollback, return clients and services to compatible known-good builds. Leave additive tables intact. Review cash awaiting shares, split bank balances and new flows before using an older writer. Restore data separately only if necessary, first to an isolated branch for comparison. Do not blindly restore a whole database over newer entries.
 
-1.  Create a new **Web Service** on Render.
-2.  Connect this repository.
-3.  Set the **Build Command**: `pip install -r requirements.txt`
-4.  Set the **Start Command**: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-5.  Add the `DATABASE_URL` environment variable.
+## Tests
 
-## Git Setup
-
-To connect this to GitHub:
-```bash
-git remote add origin git@github.com:<YOUR_USERNAME>/finance-api.git
-git push -u origin main
-```
+Use Python in the project virtual environment. From this directory run `python -m pytest app/tests -q`. The test fixture selects in-memory SQLite before importing the app, disables scheduling and sets synthetic credentials. Older root-level scripts include manual repairs and live calls. Do not run them as a test suite. A normal app startup can create tables, seed an owner and run scheduled synchronisation. Use an explicitly isolated database and disable the scheduler for experiments.

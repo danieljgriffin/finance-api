@@ -5,6 +5,9 @@ from app.database import get_db
 from app.dependencies import get_current_user_id
 from app.services.holdings_service import HoldingsService
 from app.services.search_service import SearchService
+from app.routers import order_cash
+from app.utils.portfolio import is_standalone_cash_platform
+from app.services.user_state import lock_owner
 from app.schemas import Investment, InvestmentCreate, InvestmentUpdate, PlatformCash, PlatformCashUpdate
 from app.utils.runtime import require_remote_data_enabled
 
@@ -12,6 +15,9 @@ router = APIRouter(
     prefix="/holdings",
     tags=["holdings"]
 )
+
+# Static /order-cash PUT must precede the dynamic /{investment_id}.
+router.include_router(order_cash.router)
 
 # Singleton search service instance (stateless except for cache)
 _search_service = SearchService()
@@ -50,7 +56,9 @@ def add_investment(
     user_id: int = Depends(get_current_user_id)
 ):
     service = HoldingsService(db, user_id)
-    return service.add_investment(investment.platform, investment)
+    if is_standalone_cash_platform(investment.platform):
+        raise HTTPException(422, "Use Cash for bank balances and a broker for investments.")
+    return service.add_investment(investment.platform, investment, match_symbol=True)
 
 @router.put("/{investment_id}", response_model=Investment)
 def update_investment(
@@ -104,6 +112,7 @@ def update_platform_cash(
         raise HTTPException(status_code=422, detail="cash_balance or amount is required")
     service = HoldingsService(db, user_id)
     balance = cash_data.cash_balance if cash_data is not None else amount
+    order_cash.guard_legacy_change(db, user_id, platform, cash_total=balance)
     return service.update_platform_cash(platform, balance)
 
 @router.post("/platform/rename")
@@ -114,7 +123,13 @@ def rename_platform(
     user_id: int = Depends(get_current_user_id)
 ):
     service = HoldingsService(db, user_id)
-    return service.rename_platform(old_name, new_name)
+    if any(is_standalone_cash_platform(n) for n in (old_name, new_name)):
+        raise HTTPException(409, "Cash is reserved for bank balances.")
+    order_cash.guard_legacy_change(db, user_id, old_name, new_name)
+    try:
+        return service.rename_platform(old_name, new_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 @router.post("/platform/color")
 def update_platform_color(
@@ -124,6 +139,7 @@ def update_platform_color(
     user_id: int = Depends(get_current_user_id)
 ):
     service = HoldingsService(db, user_id)
+    lock_owner(db, user_id)
     return service.update_platform_color(platform, color)
 
 @router.get("/platform/colors")
@@ -141,7 +157,13 @@ def delete_platform(
     user_id: int = Depends(get_current_user_id)
 ):
     service = HoldingsService(db, user_id)
-    return service.delete_platform(platform_name)
+    if is_standalone_cash_platform(platform_name):
+        raise HTTPException(409, "Use the Cash page to manage your banks.")
+    order_cash.guard_legacy_change(db, user_id, platform_name)
+    try:
+        return service.delete_platform(platform_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 @router.post("/refresh-prices")
 async def refresh_prices(
@@ -161,6 +183,7 @@ class Trading212ImportRequest(BaseModel):
     account_type: Literal['isa', 'gia'] = 'isa'
 
 @router.post("/import/trading212")
+@router.post("/config/trading212")
 async def import_trading212(
     request: Trading212ImportRequest,
     db: Session = Depends(get_db),
@@ -168,93 +191,15 @@ async def import_trading212(
 ):
     """Import investments from Trading212 and save credentials for auto-sync"""
     require_remote_data_enabled()
-    import logging
-    import traceback
-    logger = logging.getLogger(__name__)
-    
-    logger.info(f"T212 Import: Starting {request.account_type} for user {user_id}")
-    logger.info(f"T212 Import: API Key length={len(request.api_key_id)}, Secret length={len(request.api_secret_key)}")
-    
-    holdings_service = HoldingsService(db, user_id)
+    service = HoldingsService(db, user_id)
     try:
-        other_type = 'gia' if request.account_type == 'isa' else 'isa'
-        other_credentials = holdings_service.get_trading212_credentials(other_type)
-        if (
-            other_credentials
-            and other_credentials['api_key_id'] == request.api_key_id.strip()
-            and other_credentials['api_secret_key'] == request.api_secret_key.strip()
-        ):
-            raise ValueError(
-                "These credentials are already connected to the other Trading 212 account. "
-                "Generate a separate key while viewing the intended account."
-            )
-
-        # Resolve and verify the external account before writing any holdings so
-        # an account cannot accidentally be imported under both ISA and GIA.
-        import asyncio
-        from app.services.trading212_service import Trading212Service
-        t212 = Trading212Service(request.api_key_id, request.api_secret_key)
-        account_summary = await asyncio.get_running_loop().run_in_executor(
-            None, t212.fetch_account_summary
+        return await service.sync_trading212_investments(
+            request.api_key_id, request.api_secret_key,
+            account_type=request.account_type, save_credentials=True,
         )
-        account_id = str(account_summary['id'])
-        if (
-            other_credentials
-            and other_credentials.get('account_id') == account_id
-        ):
-            raise ValueError(
-                "That Trading 212 account is already connected under the other account type."
-            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        # First, sync investments (this validates the credentials work)
-        logger.info("T212 Import: Calling sync_trading212_investments...")
-        result = await holdings_service.sync_trading212_investments(
-            request.api_key_id,
-            request.api_secret_key,
-            account_type=request.account_type,
-            account_summary=account_summary,
-        )
-        
-        # If sync succeeded, ALWAYS save credentials for auto-sync
-        logger.info("T212 Import: Sync succeeded, saving credentials...")
-        holdings_service.save_trading212_credentials(
-            request.api_key_id,
-            request.api_secret_key,
-            account_type=request.account_type,
-            account_id=result.get('account_id'),
-        )
-        
-        logger.info(f"T212 Import: Complete! Result: {result}")
-        return result
-    except ValueError as e:
-        # Expected errors (auth failures, rate limits)
-        logger.error(f"T212 Import: ValueError - {str(e)}")
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        # Unexpected errors - log full traceback
-        logger.error(f"T212 Import: Unexpected error - {str(e)}")
-        logger.error(f"T212 Import: Traceback - {traceback.format_exc()}")
-        raise HTTPException(status_code=500, detail=f"Internal error: {str(e)}")
-
-class T212Config(BaseModel):
-    api_key_id: str
-    api_secret_key: str
-    account_type: Literal['isa', 'gia'] = 'isa'
-
-@router.post("/config/trading212")
-def save_trading212_config(
-    config: T212Config,
-    db: Session = Depends(get_db),
-    user_id: int = Depends(get_current_user_id)
-):
-    """Save Trading212 API credentials securely"""
-    holdings_service = HoldingsService(db, user_id)
-    success = holdings_service.save_trading212_credentials(
-        config.api_key_id,
-        config.api_secret_key,
-        account_type=config.account_type,
-    )
-    return {"status": "success" if success else "error"}
 
 @router.get("/config/trading212")
 def get_trading212_config(

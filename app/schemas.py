@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field, model_validator
 from typing import Optional, List, Dict, Any, Literal
 from datetime import datetime, date
+from app.utils.reporting import reporting_day
 
 # Investment Schemas
 class InvestmentBase(BaseModel):
@@ -160,7 +161,7 @@ class MonthlyInvestment(BaseModel):
 
 # Portfolio Cash Flow Schemas
 class PortfolioCashFlowCreate(BaseModel):
-    effective_date: date = Field(default_factory=date.today)
+    effective_date: date = Field(default_factory=reporting_day)
     amount: float = Field(gt=0)
     flow_type: Literal['withdrawal', 'transfer', 'correction']
     source_platform: Optional[str] = None

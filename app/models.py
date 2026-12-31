@@ -141,6 +141,26 @@ class FinancePlan(Base):
     details = Column(JSON, nullable=False)
 
 
+class PlannedPurchaseReceipt(Base):
+    """Saved with the holding so a retry cannot record a second purchase."""
+    __tablename__ = "planned_purchase_receipts"
+
+    user_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
+    entry_key = Column(String(100), primary_key=True)
+    purchase = Column(JSON, nullable=False)
+    result = Column(JSON, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class MonthlyPlan(Base):
+    __tablename__ = "monthly_plans"
+
+    user_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
+    month = Column(Date, primary_key=True)
+    recurring = Column(Boolean, primary_key=True)
+    details = Column(JSON, nullable=False)
+
+
 class MonthlyInvestment(Base):
     __tablename__ = 'monthly_investments'
     

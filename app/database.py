@@ -11,7 +11,7 @@ SQLALCHEMY_DATABASE_URI = settings.DATABASE_URL
 if SQLALCHEMY_DATABASE_URI.startswith("postgres://"):
     SQLALCHEMY_DATABASE_URI = SQLALCHEMY_DATABASE_URI.replace("postgres://", "postgresql://", 1)
 
-engine_options = {"poolclass": NullPool}
+engine_options = {"poolclass": NullPool, "hide_parameters": True}
 if SQLALCHEMY_DATABASE_URI.startswith("sqlite"):
     engine_options["connect_args"] = {"check_same_thread": False}
 

@@ -3,14 +3,42 @@ from sqlalchemy.orm import Session
 from typing import List
 from app.database import get_db
 from app.dependencies import get_current_user_id
-from app.models import Goal
+from app.models import Goal, User
+from app.services.user_state import lock_owner
+from pydantic import BaseModel, ConfigDict, Field
 from app.schemas import GoalCreate, Goal as GoalSchema
-from datetime import datetime
+from datetime import datetime, date
 
 router = APIRouter(
     prefix="/goals",
     tags=["goals"]
 )
+
+
+RETURN_TARGET = "worth_return_target_percent"
+
+
+class ReturnTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    percent: float = Field(ge=.1, le=100, allow_inf_nan=False, strict=True)
+
+
+@router.get("/return-target", response_model=ReturnTarget)
+def read_return_target(db: Session = Depends(get_db), user_id: int = Depends(get_current_user_id)):
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(404, "Account unavailable.")
+    return ReturnTarget(percent=(user.preferences or {}).get(RETURN_TARGET, 10))
+
+
+@router.put("/return-target", response_model=ReturnTarget)
+def save_return_target(change: ReturnTarget, db: Session = Depends(get_db),
+                       user_id: int = Depends(get_current_user_id)):
+    user = lock_owner(db, user_id)
+    user.preferences = {**(user.preferences or {}), RETURN_TARGET: change.percent}
+    db.commit()
+    return change
+
 
 @router.get("/", response_model=List[GoalSchema])
 def get_goals(
@@ -58,6 +86,13 @@ def update_goal(
         raise HTTPException(status_code=404, detail="Goal not found")
     
     for key, value in updates.items():
+        if key not in GoalCreate.model_fields:
+            continue
+        if key == "target_date":
+            try:
+                value = date.fromisoformat(value)
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(422, "Invalid target date") from exc
         if key == "status":
              # If moving to completed state from non-completed
              status_upper = value.upper() if isinstance(value, str) else value

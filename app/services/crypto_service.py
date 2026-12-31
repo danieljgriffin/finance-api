@@ -1,10 +1,14 @@
 from sqlalchemy.orm import Session
-from app.models import CryptoWallet, CryptoBalanceSnapshot, Investment
+from app.models import CryptoWallet, CryptoBalanceSnapshot
 from datetime import datetime
 import httpx
 from hdwallet import HDWallet
 from hdwallet.cryptocurrencies import Bitcoin as BTC
-from typing import List, Dict, Optional
+from typing import List
+
+class WalletSyncError(Exception):
+    """An incomplete provider result cannot replace the last confirmed balance."""
+
 
 class CryptoService:
     def __init__(self, db: Session):
@@ -41,8 +45,6 @@ class CryptoService:
                      
             return False
 
-        return addresses
-
     def derive_addresses(self, xpub: str, count: int = 20) -> List[str]:
         """Derive addresses or return single address if input is not an xpub"""
         # If it looks like a single address, return it directly
@@ -51,8 +53,6 @@ class CryptoService:
 
         addresses = []
         try:
-            import base58
-            
             import base58
             
             # Transform key for library compatibility (Force Root + XPUB Header)
@@ -73,8 +73,7 @@ class CryptoService:
                 data[9:13] = [0, 0, 0, 0] # Child Number
                 
                 key_to_load = base58.b58encode_check(bytes(data)).decode()
-            except Exception as e:
-                print(f"Key transformation failed: {e}")
+            except Exception:
                 key_to_load = xpub
 
             # Use verified imports for robust derivation
@@ -102,94 +101,52 @@ class CryptoService:
                 hdwallet._hd.drive(i) # Index
                 addresses.append(hdwallet.address())
                 
-        except Exception as e:
-            print(f"Derivation error: {e}")
+        except Exception:
             return []
             
         return addresses
 
     async def fetch_balance(self, addresses: List[str]) -> float:
-        """Fetch balance for multiple addresses using mempool.space"""
+        """Only return a balance after all derived addresses have responded."""
+        if not addresses or len(addresses) != len(set(addresses)):
+            raise WalletSyncError("Could not validate the wallet addresses.")
         total_sats = 0
-        
-        # mempool.space doesn't have a bulk address endpoint in free tier easily?
-        # Actually it does not. We might need to loop or use their "address" endpoint.
-        # Rate limit might be an issue. 
-        # Better approach: check xpub summary if supported? No, mempool.space doesn't support xpub natively in public API.
-        # We must check addresses. Limit to first 20 for MVP.
-        
-        async with httpx.AsyncClient() as client:
-            # Parallelize?
-            for addr in addresses:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            for address in addresses:
                 try:
-                    resp = await client.get(f"{self.MEMPOOL_API}/address/{addr}")
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        chain_stats = data.get('chain_stats', {})
-                        mempool_stats = data.get('mempool_stats', {})
-                        
-                        funded = chain_stats.get('funded_txo_sum', 0)
-                        spent = chain_stats.get('spent_txo_sum', 0)
-                        
-                        # Add unconfirmed? Optional. Let's stick to confirmed for safety + mempool if desired.
-                        # User usually wants to see what's "there" so confirmed + unconfirmed is best.
-                        funded += mempool_stats.get('funded_txo_sum', 0)
-                        spent += mempool_stats.get('spent_txo_sum', 0)
-                        
-                        total_sats += (funded - spent)
-                except Exception as e:
-                    print(f"Error fetching {addr}: {e}")
-                    
-        return total_sats / 100_000_000.0 # Convert Sats to BTC
+                    response = await client.get(f"{self.MEMPOOL_API}/address/{address}")
+                    if response.status_code != 200:
+                        raise WalletSyncError("Wallet provider unavailable. Try again later.")
+                    data = response.json()
+                    if data["address"] != address:
+                        raise WalletSyncError("Wallet provider returned a different address.")
+                    for section in ("chain_stats", "mempool_stats"):
+                        funded = data[section]["funded_txo_sum"]
+                        spent = data[section]["spent_txo_sum"]
+                        if any(type(value) is not int or value < 0 for value in (funded, spent)):
+                            raise WalletSyncError("Invalid wallet balance.")
+                        total_sats += funded - spent
+                except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+                    raise WalletSyncError("Could not verify the full wallet balance.") from exc
+        if total_sats < 0:
+            raise WalletSyncError("Invalid wallet balance.")
+        return total_sats / 100_000_000.0
 
-    async def sync_wallet(self, wallet: CryptoWallet):
-        """Syncs a single wallet"""
-        if not wallet or not wallet.xpub:
-            return
-
-        wallet.status = 'syncing'
-        self.db.commit()
-
-        addresses = self.derive_addresses(wallet.xpub)
-        if not addresses:
-            wallet.status = 'error'
-            self.db.commit()
-            return
-
-        balance_btc = await self.fetch_balance(addresses)
-        
-        # Update snapshot
-        snapshot = CryptoBalanceSnapshot(
-            wallet_id=wallet.id,
-            balance=balance_btc,
-            currency='BTC'
-        )
-        self.db.add(snapshot)
-        
-        # Update Wallet Info
+    def record_balance(self, wallet: CryptoWallet, balance: float) -> None:
+        """Stage the snapshot and linked holding in the same transaction."""
+        self.db.add(CryptoBalanceSnapshot(wallet=wallet, balance=balance, currency="BTC"))
         wallet.last_synced_at = datetime.utcnow()
-        wallet.status = 'active'
-        
-        # Update Investment Holdings
-        # If user has set "shares" manually, this will overwrite it. 
-        if wallet.investment:
-            wallet.investment.holdings = balance_btc
-            wallet.investment.last_updated = datetime.utcnow()
-            
-        self.db.commit()
-        return balance_btc
+        wallet.status = "active"
+        wallet.investment.holdings = balance
+        wallet.investment.last_updated = wallet.last_synced_at
 
-    def create_wallet_for_investment(self, investment_id: int, xpub: str):
-        # Validate first
-        if not self.validate_xpub(xpub):
-            raise ValueError("Invalid XPUB format")
-            
-        wallet = CryptoWallet(
-            investment_id=investment_id,
-            xpub=xpub,
-            status='active'
-        )
-        self.db.add(wallet)
+    async def sync_wallet(self, wallet: CryptoWallet) -> float:
+        try:
+            balance = await self.fetch_balance(self.derive_addresses(wallet.xpub))
+        except WalletSyncError:
+            wallet.status = "error"
+            self.db.commit()
+            raise
+        self.record_balance(wallet, balance)
         self.db.commit()
-        self.db.refresh(wallet)
-        return wallet
+        return balance

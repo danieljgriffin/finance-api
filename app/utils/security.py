@@ -33,7 +33,7 @@ def encrypt_value(value: str) -> str:
         encrypted_bytes = cipher.encrypt(value.encode())
         return encrypted_bytes.decode()
     except Exception as e:
-        logger.error(f"Encryption failed: {e}")
+        logger.error("Encryption failed (%s)", type(e).__name__)
         raise e
 
 def decrypt_value(encrypted_value: str) -> str:
@@ -44,5 +44,5 @@ def decrypt_value(encrypted_value: str) -> str:
         decrypted_bytes = cipher.decrypt(encrypted_value.encode())
         return decrypted_bytes.decode()
     except Exception as e:
-        logger.error(f"Decryption failed: {e}")
+        logger.error("Decryption failed (%s)", type(e).__name__)
         raise e

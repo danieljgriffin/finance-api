@@ -28,7 +28,7 @@ def test_create_and_get_goal(client: TestClient):
     assert len(goals) > 0
     assert goals[0]["title"] == "Retire Early"
 
-def test_holdings_flow(client: TestClient):
+def test_holdings_flow(client: TestClient, test_user_id):
     # Add an investment
     inv_data = {
         "platform": "Fidelity",

@@ -1,5 +1,7 @@
 import yfinance as yf
 import logging
+from math import isfinite
+from numbers import Real
 import requests
 import re
 from typing import Optional, Dict, List
@@ -78,7 +80,7 @@ class PriceFetcher:
             'LU0345781172': {
                 'name': 'Ninety One GSF Global Natural Resources Class I - Acc',
                 'hl_url': 'https://www.hl.co.uk/funds/fund-discounts,-prices--and--factsheets/search-results/n/ninety-one-gsf-global-natural-resources-class-i-accumulation',
-                'ft_url': 'https://markets.ft.com/data/funds/tearsheet/performance?s=LU0954591375:GBP'
+                'ft_url': 'https://markets.ft.com/data/funds/tearsheet/summary?s=LU0345781172:GBP'
             },
             **{
                 isin: {**fund, 'ft_url': f'https://markets.ft.com/data/funds/tearsheet/summary?s={isin}:GBP'}
@@ -86,14 +88,10 @@ class PriceFetcher:
             },
         }
         
-        # Fallback prices (manually updated periodically)
-        self.fallback_prices = {
-            'GB00BYVGKV59': 3.5510,   # Baillie Gifford Positive Change (355.10p)
-            'LU1033663649': 9.334,    # Fidelity Global Technology (933.40p)
-            'LU0345781172': 48.24,    # Ninety One Natural Resources
-            'GB00BMN91T34': 2.1106    # UBS S&P 500 (211.06p)
-        }
-    
+    @staticmethod
+    def valid_price(value: Optional[float]) -> bool:
+        return isinstance(value, Real) and not isinstance(value, bool) and isfinite(value) and value > 0
+
     def get_crypto_price_from_coingecko(self, symbol: str) -> Optional[float]:
         """Fetch cryptocurrency price from CoinGecko"""
         try:
@@ -127,122 +125,74 @@ class PriceFetcher:
             logger.error(f"Error fetching CoinGecko price: {e}")
         return None
 
-    # Simple in-memory cache: {symbol: {'price': float, 'time': datetime}}
+    # A live quote and a previous close can differ for the same instrument.
     _PRICE_CACHE = {}
-    _CACHE_TTL_SECONDS = 300 # 5 Minutes Cache to be safe
+    _CACHE_TTL_SECONDS = 300
 
     def get_price(self, symbol: str, use_previous_close: bool = False) -> Optional[float]:
-        """Fetch current price for a given symbol with caching"""
+        """Return a verified positive GBP quote, or None to retain the last observation."""
+        if not symbol:
+            return None
+        cache_key = (symbol, use_previous_close)
+        now = datetime.utcnow()
+        cached = self._PRICE_CACHE.get(cache_key)
+        if cached and 0 <= (now - cached['time']).total_seconds() < self._CACHE_TTL_SECONDS:
+            return cached['price']
         try:
-            if not symbol: return None
-            
-            # Check Cache
-            now = datetime.now()
-            cached = self._PRICE_CACHE.get(symbol)
-            if cached:
-                age = (now - cached['time']).total_seconds()
-                # If cache is valid (abs(age) handles partial clock weirdness, though unexpected)
-                if age < self._CACHE_TTL_SECONDS:
-                    # logger.info(f"PriceFetcher: Using cached value for {symbol} (Age: {int(age)}s)")
-                    return cached['price']
+            price = self._fetch_price(symbol, use_previous_close)
+            if self.valid_price(price):
+                self._PRICE_CACHE[cache_key] = {'price': price, 'time': now}
+                return price
+        except Exception as exc:
+            logger.warning("Unable to fetch %s quote (%s)", symbol, type(exc).__name__)
+        return None
 
-            # Crypto
-            is_crypto = False
-            clean_symbol = symbol.replace('-USD', '').upper()
-            if clean_symbol in self.crypto_mappings:
-                is_crypto = True
+    def _fetch_price(self, symbol: str, use_previous_close: bool) -> Optional[float]:
+        clean_symbol = symbol.replace('-USD', '').upper()
+        if clean_symbol in self.crypto_mappings:
+            if not use_previous_close:
                 price = self.get_crypto_price_from_coingecko(symbol)
-                if price:
-                    self._PRICE_CACHE[symbol] = {'price': price, 'time': now}
+                if self.valid_price(price):
                     return price
-                
-                # If CoinGecko failed, enforce -USD suffix for fallbacks
-                if not symbol.endswith('-USD'):
-                    symbol = f"{clean_symbol}-USD"
-            
-            # Special funds
-            if symbol in self.special_funds:
-                price = self.get_special_fund_price(symbol)
-                if price:
-                    self._PRICE_CACHE[symbol] = {'price': price, 'time': now}
-                    return price
-                
-            # Yahoo Finance
-            ticker = yf.Ticker(symbol)
-            
-            price = None
-            currency = 'USD' # Default assumption
-            
-            # Method 1: fast_info (Newer, faster, less prone to breaking)
+            symbol = f"{clean_symbol}-USD"
+
+        if symbol in self.special_funds:
+            return self.get_special_fund_price(symbol)
+
+        ticker = yf.Ticker(symbol)
+        price, currency = None, None
+        try:
+            info = ticker.fast_info
+            price = info.previous_close if use_previous_close else info.last_price
+            currency = info.currency
+        except Exception:
+            pass
+
+        # History and scraped live quotes do not guarantee the requested previous close.
+        if not self.valid_price(price) or not currency:
+            if use_previous_close:
+                return None
             try:
-                if use_previous_close:
-                    price = ticker.fast_info.previous_close
-                    currency = ticker.fast_info.currency
-                    # logger.info(f"PriceFetcher: Got previous_close for {symbol}: {price} {currency}")
-                else:
-                    price = ticker.fast_info.last_price
-                    currency = ticker.fast_info.currency
-                    # logger.info(f"PriceFetcher: Got fast_info for {symbol}: {price} {currency}")
-            except Exception as e:
-                # logger.warning(f"PriceFetcher: fast_info failed for {symbol}: {e}")
+                hist = ticker.history(period="5d")
+                if not hist.empty:
+                    price = float(hist['Close'].iloc[-1])
+                    currency = (ticker.history_metadata or {}).get('currency')
+            except Exception:
                 pass
-            
-            # Method 2: History (Reliable Fallback)
-            if price is None:
-                try:
-                    hist = ticker.history(period="5d")
-                    if not hist.empty:
-                        price = float(hist['Close'].iloc[-1])
-                        meta = ticker.history_metadata
-                        if meta and 'currency' in meta:
-                            currency = meta['currency']
-                        elif symbol.endswith('.L'):
-                            currency = 'GBp'
-                        # logger.info(f"PriceFetcher: Got history price for {symbol}: {price} {currency}")
-                except Exception as e:
-                    # logger.warning(f"PriceFetcher: history failed for {symbol}: {e}")
-                    pass
-
-            # Method 3: Google Finance Fallback (If Yahoo Failed)
-            if price is None:
-                # logger.info(f"PriceFetcher: Yahoo failed for {symbol}, trying Google Finance...")
+            if not self.valid_price(price) or not currency:
                 result = self.scrape_google_finance(symbol)
-                if result:
-                    price, detected_currency = result
-                    if detected_currency:
-                        currency = detected_currency
-                    elif symbol.endswith('.L'): 
-                         # Fallback if Google gave just number without currency symbol
-                         # Heuristic: If > 500, assume Pence (GBp)
-                         # VUAG.L (98.0) -> GBP (Don't divide)
-                         # RR.L (1250) -> GBp (Divide)
-                         if float(price) > 500:
-                             currency = 'GBp'
-                         else:
-                             currency = 'GBP'
+                if not result:
+                    return None
+                price, currency = result
 
-            # Process Price
-            if price is not None:
-                final_price = float(price)
-                
-                # Normalization
-                if currency == 'GBp' or currency == 'GBX': 
-                    final_price = final_price / 100
-                elif symbol.endswith('.L') and final_price > 500 and currency != 'GBP':
-                     # Catch-all for UK stocks that look like Pence but currency wasn't set to GBP explicitly
-                     final_price = final_price / 100
-                    
-                if currency == 'USD':
-                    final_price = self.convert_usd_to_gbp(final_price)
-                
-                # Update Cache
-                self._PRICE_CACHE[symbol] = {'price': final_price, 'time': now}
-                return final_price
-                
-        except Exception as e:
-            logger.error(f"Error fetching price for {symbol}: {e}")
-            # Fallback to cache even if expired? Optional, but stick to standard for now.
-        
+        if not self.valid_price(price):
+            return None
+        if currency in {"GBp", "GBX"}:
+            return price / 100.0
+        if currency == "GBP":
+            return price
+        if currency == "USD":
+            return self.convert_usd_to_gbp(price)
         return None
 
     def get_special_fund_price(self, isin: str) -> Optional[float]:
@@ -254,14 +204,13 @@ class PriceFetcher:
         if 'yahoo_symbol' in fund_info:
             try:
                 ticker = yf.Ticker(fund_info['yahoo_symbol'])
-                try:
-                    price = ticker.fast_info.last_price
-                    if price:
-                        if isin.startswith('GB') and price > 10:
-                            price = price / 100
+                info = ticker.fast_info
+                price = info.last_price
+                if self.valid_price(price):
+                    if info.currency in {"GBp", "GBX"}:
+                        return price / 100
+                    if info.currency == "GBP":
                         return price
-                except:
-                    pass
             except Exception as e:
                 logger.warning(f"Yahoo Finance failed for special fund {isin}: {e}")
         
@@ -277,11 +226,6 @@ class PriceFetcher:
             price = self.scrape_hl_price(fund_info['hl_url'])
             if price: return price
              
-        # 4. Use fallback price
-        if isin in self.fallback_prices:
-            logger.info(f"Using fallback price for {fund_info['name']}")
-            return self.fallback_prices[isin]
-            
         return None
     
     def scrape_hl_price(self, url: str) -> Optional[float]:
@@ -333,42 +277,27 @@ class PriceFetcher:
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
             }
             response = requests.get(url, headers=headers, timeout=10)
+            if response.status_code != 200:
+                return None
             content = response.text
             
-            # 1. Try regex on raw HTML (ft.com structure)
-            # Pattern: Price (GBP)</span><span class="mod-ui-data-list__value">10.45</span>
-            # Also handle GBX (Pence) seen for some funds like UBS
-            html_patterns = [
-                # GBP Patterns
-                (r'Price\s*\(GBP\)</span>\s*<span[^>]*>(\d+\.?\d*)</span>', 1.0),
-                (r'Price\s*\(GBP\)\s*(\d+\.?\d*)', 1.0),
-                (r'Price\s*</span>\s*<span[^>]*>£?(\d+\.?\d*)</span>', 1.0),
-                
-                # GBX Patterns (Pence) -> Divide by 100
-                (r'Price\s*\(GBX\)</span>\s*<span[^>]*>(\d+\.?\d*)</span>', 100.0),
-                (r'Price\s*\(GBX\)\s*(\d+\.?\d*)', 100.0),
-            ]
-            
-            for pattern, divisor in html_patterns:
-                matches = re.findall(pattern, content, re.IGNORECASE)
-                if matches:
-                    return float(matches[0]) / divisor
-
-            # 2. Try trafilatura extraction if HTML regex failed
-            try:
-                extracted = trafilatura.extract(content)
-                if extracted:
-                    # Check GBP
-                    matches = re.findall(r'Price\s*\(GBP\)\s*(\d+\.?\d*)', extracted, re.IGNORECASE)
-                    if matches:
-                        return float(matches[0])
-                        
-                    # Check GBX
-                    matches = re.findall(r'Price\s*\(GBX\)\s*(\d+\.?\d*)', extracted, re.IGNORECASE)
-                    if matches:
-                        return float(matches[0]) / 100.0
-            except:
-                pass
+            # GBP and GBp differ by a factor of 100. Require an explicit unit
+            # and a complete price, including any thousands separators.
+            pattern = re.compile(
+                r"(?i:price)\s*(?:\((GBP|GBX|GBp)\))?\s*"
+                r"(?:</span>\s*<span[^>]*>)?\s*(£?)"
+                r"(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?(?=\s|<|$)"
+            )
+            match = pattern.search(content)
+            if not match:
+                match = pattern.search(trafilatura.extract(content) or "")
+            if match:
+                unit, pound_sign, integer, fraction = match.groups()
+                if pound_sign and unit not in (None, "GBP"):
+                    return None
+                if unit or pound_sign:
+                    price = float(integer.replace(",", "") + (fraction or ""))
+                    return price / 100 if unit in {"GBX", "GBp"} else price
                 
         except Exception:
              pass
@@ -437,7 +366,7 @@ class PriceFetcher:
         prices = {}
         for symbol in symbols:
             p = self.get_price(symbol)
-            if p: prices[symbol] = p
+            if self.valid_price(p): prices[symbol] = p
         return prices
 
     async def get_price_async(self, symbol: str, use_previous_close: bool = False) -> Optional[float]:
@@ -457,7 +386,7 @@ class PriceFetcher:
                 # Add random jitter to avoid burst patterns
                 await asyncio.sleep(random.uniform(0.5, 2.0))
                 price = await self.get_price_async(symbol, use_previous_close)
-                if price:
+                if self.valid_price(price):
                     prices[symbol] = price
 
         await asyncio.gather(*(fetch_with_sem(s) for s in symbols))
@@ -478,67 +407,38 @@ class PriceFetcher:
                 if matches:
                     return float(matches[0].replace(',', '').strip())
                 
-                # Fallback Regex: Look for pattern "1 USD =" ... "0.7410 GBP" or similar structure
-                # Or look for "data-last-price" attribute if available (often not in SSR)
-                # Let's try searching for the value directly if it follows "1 USD ="
-                # But that's hard. Let's try a broader class search.
-                broad_matches = re.findall(r'>(\d+\.\d{4,})<', response.text)
-                # Filter for reasonable FX range (0.5 to 1.0)
-                for m in broad_matches:
-                    val = float(m)
-                    if 0.5 < val < 1.0:
-                        return val
-                        
         except Exception as e:
             logger.warning(f"Google Currency scrape failed: {e}")
         return None
 
-    def get_usd_to_gbp_rate(self) -> float:
-        """Get current USD to GBP rate"""
-        # Cache check (15 mins)
-        if (self.usd_to_gbp_rate and self.last_rate_update and 
-            (datetime.now() - self.last_rate_update).seconds < 900):
+    def get_usd_to_gbp_rate(self) -> Optional[float]:
+        """Do not overwrite a good valuation with an assumed conversion rate."""
+        now = datetime.utcnow()
+        if (self.usd_to_gbp_rate and self.last_rate_update
+                and 0 <= (now - self.last_rate_update).total_seconds() < 900):
             return self.usd_to_gbp_rate
-            
-        rate = None
-        
-        # 1. Google Finance (Primary)
+
         rate = self.scrape_google_currency()
-
-        # 2. Yahoo Finance (Backup)
-        if not rate:
+        if not self.valid_price(rate):
             try:
-                # Try Direct Pair
-                ticker = yf.Ticker('USDGBP=X') 
-                price = ticker.fast_info.last_price
-                if price and price > 0.5:
-                    rate = float(price)
-                else:
-                    # Fallback to Inverse
-                    ticker = yf.Ticker('GBPUSD=X')
-                    hist = ticker.history(period='1d')
-                    if not hist.empty:
-                        rate = 1 / float(hist['Close'].iloc[-1])
-            except Exception as e:
-                # logger.warning(f"Yahoo FX failed: {e}")
-                pass
-
-        # 3. Static Fallback
-        if not rate:
-            rate = 0.75 # Updated to roughly 1.33 USD/GBP 
-            
-        # Update Cache
+                rate = yf.Ticker('USDGBP=X').fast_info.last_price
+            except Exception:
+                rate = None
+        if not self.valid_price(rate):
+            try:
+                history = yf.Ticker('GBPUSD=X').history(period='1d')
+                inverse = float(history['Close'].iloc[-1])
+                if self.valid_price(inverse):
+                    rate = 1 / inverse
+            except Exception:
+                rate = None
+        if not self.valid_price(rate):
+            logger.warning("USD/GBP conversion unavailable")
+            return None
         self.usd_to_gbp_rate = rate
-        self.last_rate_update = datetime.now()
-        
-        return rate 
-            
-        # Update Cache
-        self.usd_to_gbp_rate = rate
-        self.last_rate_update = datetime.now()
-        
+        self.last_rate_update = now
         return rate
 
     def convert_usd_to_gbp(self, usd_price: float) -> Optional[float]:
         rate = self.get_usd_to_gbp_rate()
-        return usd_price * rate
+        return usd_price * rate if self.valid_price(rate) else None

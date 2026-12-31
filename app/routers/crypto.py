@@ -1,89 +1,78 @@
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
-from sqlalchemy.orm import Session
-from app.database import get_db
-from app.services.crypto_service import CryptoService
-from app.services.holdings_service import HoldingsService
-from app.schemas import InvestmentCreate
-from app.models import Investment, CryptoWallet
-from app.utils.runtime import require_remote_data_enabled
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy.orm import Session
 
-router = APIRouter(
-    prefix="/crypto",
-    tags=["crypto"]
-)
+from app.database import get_db
+from app.dependencies import get_current_user_id
+from app.models import Investment, CryptoWallet, User
+from app.services.crypto_service import CryptoService, WalletSyncError
+from app.utils.runtime import require_remote_data_enabled
+
+router = APIRouter(prefix="/crypto", tags=["crypto"])
+
 
 class ConnectCryptoRequest(BaseModel):
-    platform_id: str # The name of the platform (since we use strings for platform names currently)
-    name: str # Wallet Nickname
+    platform_id: str
+    name: str
     xpub: str
-    user_id: int
+
 
 @router.post("/connect-investment")
 async def connect_crypto_investment(
-    request: ConnectCryptoRequest, 
-    background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db)
+    request: ConnectCryptoRequest,
+    db: Session = Depends(get_db),
+    user_id: int = Depends(get_current_user_id),
 ):
-    """
-    Creates a new Investment entry and links a CryptoWallet to it.
-    Triggers an immediate background sync.
-    """
+    """Verify the entire balance before creating any wallet or placeholder holding."""
     require_remote_data_enabled()
-    holdings_service = HoldingsService(db, request.user_id)
-    crypto_service = CryptoService(db)
-    
-    # 1. Validate XPUB
-    if not crypto_service.validate_xpub(request.xpub):
-         raise HTTPException(status_code=400, detail="Invalid XPUB format")
-
-    # 2. Create Investment (placeholder values initially)
-    # We set holdings to 0 initially, will update after sync
-    inv_create = InvestmentCreate(
-        platform=request.platform_id,
-        name=request.name,
-        symbol="BTC", # Default to BTC for now
-        holdings=0.0,
-        amount_spent=0.0,
-        average_buy_price=0.0,
-        current_price=0.0 # Will be updated by price fetcher later
-    )
-    
-    investment = holdings_service.add_investment(request.platform_id, inv_create)
-    
-    # 3. Create CryptoWallet
+    service = CryptoService(db)
+    if not service.validate_xpub(request.xpub):
+        raise HTTPException(status_code=400, detail="Invalid wallet address or extended public key.")
+    addresses = service.derive_addresses(request.xpub)
+    if not addresses:
+        raise HTTPException(status_code=400, detail="Unable to read this wallet address or key.")
     try:
-        wallet = crypto_service.create_wallet_for_investment(investment.id, request.xpub)
-    except ValueError as e:
-        # Rollback investment creation if wallet fails? 
-        # For now, just raise
-        raise HTTPException(status_code=400, detail=str(e))
-        
-    # 4. Trigger Sync (Blocking for immediate UX feedback)
-    # background_tasks.add_task(crypto_service.sync_wallet, wallet)
-    await crypto_service.sync_wallet(wallet)
-    
-    # Refresh wallet to get updated balance for logging/return if needed
-    db.refresh(wallet)
-    
+        balance = await service.fetch_balance(addresses)
+    except WalletSyncError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    db.query(User.id).filter_by(id=user_id).with_for_update().one()
+    duplicate_wallet = db.query(CryptoWallet).join(Investment).filter(
+        Investment.user_id == user_id, CryptoWallet.xpub == request.xpub,
+    ).first()
+    existing_holding = db.query(Investment).filter_by(
+        user_id=user_id, platform=request.platform_id, name=request.name,
+    ).first()
+    if duplicate_wallet or existing_holding:
+        raise HTTPException(status_code=409, detail="This wallet or investment name is already in use.")
+
+    investment = Investment(user_id=user_id, platform=request.platform_id, name=request.name, symbol="BTC")
+    wallet = CryptoWallet(investment=investment, xpub=request.xpub)
+    db.add(wallet)
+    service.record_balance(wallet, balance)
+    db.commit()
     return {
-        "status": "success", 
-        "investment_id": investment.id, 
+        "status": "success",
+        "investment_id": investment.id,
         "wallet_id": wallet.id,
-        "message": "Wallet connected. Syncing in background."
+        "message": "Wallet connected and balance updated.",
     }
+
 
 @router.post("/{wallet_id}/sync")
 async def sync_wallet_endpoint(
-    wallet_id: int, 
-    background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db)
+    wallet_id: int,
+    db: Session = Depends(get_db),
+    user_id: int = Depends(get_current_user_id),
 ):
     require_remote_data_enabled()
-    crypto_service = CryptoService(db)
-    wallet = db.query(CryptoWallet).filter(CryptoWallet.id == wallet_id).first()
+    wallet = db.query(CryptoWallet).join(Investment).filter(
+        CryptoWallet.id == wallet_id, Investment.user_id == user_id,
+    ).first()
     if not wallet:
         raise HTTPException(status_code=404, detail="Wallet not found")
-        
-    background_tasks.add_task(crypto_service.sync_wallet, wallet)
-    return {"status": "sync_started"}
+    try:
+        await CryptoService(db).sync_wallet(wallet)
+    except WalletSyncError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"status": "success"}

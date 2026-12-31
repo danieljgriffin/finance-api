@@ -1,6 +1,10 @@
 import requests
-from typing import List, Dict, Optional
+from typing import List, Dict
 import logging
+
+class PositionsUnavailable(ValueError):
+    """A legacy account requires the older positions endpoint."""
+
 
 class Trading212Service:
     BASE_URL = "https://live.trading212.com/api/v0"
@@ -12,10 +16,6 @@ class Trading212Service:
             "Content-Type": "application/json",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         }
-        self.urls = [
-            "https://live.trading212.com/api/v0",
-            "https://demo.trading212.com/api/v0"
-        ]
 
     def _auth_header(self) -> str:
         """Build the Trading 212 Basic Auth header without logging credentials."""
@@ -29,66 +29,40 @@ class Trading212Service:
         return f"Basic {encoded_creds}"
 
     def _fetch_json(self, endpoint_path: str, description: str):
-        """Fetch one account-scoped Trading 212 resource from live or demo."""
-        auth_header = self._auth_header()
-        last_exception = None
-
-        for url_base in self.urls:
-            endpoint = f"{url_base}{endpoint_path}"
-            try:
-                headers = {**self.base_headers, "Authorization": auth_header}
-                logging.info(f"T212: Fetching {description} from {url_base}...")
-                response = requests.get(endpoint, headers=headers, timeout=10)
-                logging.info(f"T212: {description} response status={response.status_code}")
-
-                if response.status_code == 200:
-                    return response.json()
-                if response.status_code == 429:
-                    raise ValueError("Trading 212 rate limit exceeded. Try again later.")
-                if response.status_code == 401:
-                    logging.error("T212: UNAUTHORIZED (401) - Check API Key and Secret")
-                elif response.status_code == 403:
-                    logging.error(
-                        "T212: FORBIDDEN (403) - Check Account Data and Portfolio permissions"
-                    )
-                else:
-                    logging.warning(
-                        f"T212: Failed ({url_base}) -> Status={response.status_code}"
-                    )
-            except requests.exceptions.Timeout:
-                logging.error(f"T212: Connection timeout to {url_base}")
-                last_exception = Exception("Connection timeout")
-            except requests.exceptions.ConnectionError as exc:
-                logging.error(f"T212: Connection error to {url_base}: {exc}")
-                last_exception = exc
-            except ValueError:
-                raise
-            except Exception as exc:
-                last_exception = exc
-                logging.warning(f"T212: Error ({url_base}): {exc}")
-
-        message = (
-            f"Failed to fetch Trading 212 {description}. Verify the key was generated "
-            "for the intended account and has Account Data and Portfolio permissions."
-        )
-        if last_exception:
-            message += f" (Error: {last_exception})"
-        raise ValueError(message)
+        """Use one environment for every part of an account snapshot."""
+        headers = {**self.base_headers, "Authorization": self._auth_header()}
+        try:
+            response = requests.get(f"{self.BASE_URL}{endpoint_path}", headers=headers, timeout=10)
+            if response.status_code == 429:
+                raise ValueError("Trading 212 rate limit exceeded. Try again later.")
+            if response.status_code in (401, 403):
+                raise ValueError("Check the Trading 212 key and Account Data and Portfolio permissions.")
+            if response.status_code in (404, 405, 410) and endpoint_path == "/equity/positions":
+                raise PositionsUnavailable("Trading 212 positions endpoint unavailable.")
+            if response.status_code != 200:
+                raise ValueError(f"Trading 212 {description} unavailable. Try again later.")
+            return response.json()
+        except requests.RequestException as exc:
+            raise ValueError(f"Unable to read Trading 212 {description}. Try again later.") from exc
 
     def fetch_portfolio(self) -> List[Dict]:
         """Fetch open positions, preferring the current API's wallet values."""
         try:
             positions = self._fetch_json("/equity/positions", "positions")
+            if not isinstance(positions, list) or not all(isinstance(row, dict) for row in positions):
+                raise ValueError("Unexpected Trading 212 positions response.")
             data = []
             for position in positions:
                 instrument = position.get("instrument") or {}
                 wallet_impact = position.get("walletImpact") or {}
+                if not isinstance(instrument, dict) or not isinstance(wallet_impact, dict):
+                    raise ValueError("Invalid Trading 212 position details.")
                 data.append({
                     "_source": "positions",
                     "ticker": instrument.get("ticker", ""),
                     "name": instrument.get("name") or instrument.get("shortName"),
                     "quantity": position.get("quantity", 0),
-                    "averagePrice": position.get("averagePricePaid", 0),
+                    "averagePrice": position.get("averagePricePaid"),
                     "currentPrice": position.get("currentPrice", 0),
                     "currency": (
                         instrument.get("currency")
@@ -98,9 +72,11 @@ class Trading212Service:
                     "ppl": wallet_impact.get("unrealizedProfitLoss", 0),
                     "walletImpact": wallet_impact,
                 })
-        except ValueError:
+        except PositionsUnavailable:
             # Existing ISA keys may still expose only the legacy endpoint.
             data = self._fetch_json("/equity/portfolio", "portfolio")
+        if not isinstance(data, list):
+            raise ValueError("Unexpected Trading 212 portfolio response.")
         logging.info(f"T212: Received {len(data)} positions")
         return data
 

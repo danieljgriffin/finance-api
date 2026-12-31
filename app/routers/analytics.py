@@ -37,7 +37,7 @@ def capture_snapshot(
     return {
         "status": "success", 
         "timestamp": entry.timestamp.isoformat(),
-        "net_worth": entry.net_worth
+        "net_worth": entry.total_amount
     }
 
 @router.post("/cleanup")

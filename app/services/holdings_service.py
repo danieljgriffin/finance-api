@@ -5,6 +5,7 @@ from app.models import Investment, PlatformCash, User
 from app.schemas import InvestmentCreate
 from app.utils.portfolio import is_standalone_cash_platform
 from datetime import datetime
+from math import isfinite
 from typing import List, Dict, Optional, Any
 import asyncio
 
@@ -93,12 +94,8 @@ class HoldingsService:
             # Platform Totals
             plat_total_value = plat_current_inv_val + cash
             
-            # Trading 212 cash is part of account value, but is not investment profit.
-            # Preserve the legacy calculation for other manually managed platforms.
-            if platform_name in self.TRADING212_PLATFORMS.values():
-                plat_pl = plat_current_inv_val - plat_invested
-            else:
-                plat_pl = plat_total_value - plat_invested
+            # Uninvested cash contributes to account value only.
+            plat_pl = plat_current_inv_val - plat_invested
             
             plat_pl_percent = (plat_pl / plat_invested * 100) if plat_invested != 0 else 0
             
@@ -121,11 +118,9 @@ class HoldingsService:
             # Global Accumulation
             global_value += plat_total_value
             global_invested += plat_invested
-            # global_pl is derived from totals now, or we can sum plat_pl (mathematically same)
             global_pl += plat_pl
             
-        # 4. Global Percent. Sum the platform P/L values so Trading 212 cash is
-        # not reintroduced as profit after being excluded above.
+        # 4. Global percentage uses the same cost basis as each platform.
         global_pl_percent = (global_pl / global_invested * 100) if global_invested != 0 else 0
         
         # 5. Sort by value descending, except standalone Cash is always last.
@@ -172,7 +167,10 @@ class HoldingsService:
         self.db.commit()
         return cash_entry
 
-    def add_investment(self, platform: str, investment_data: InvestmentCreate, *, match_symbol: bool = False):
+    def add_investment(
+        self, platform: str, investment_data: InvestmentCreate, *,
+        match_symbol: bool = False, commit: bool = True,
+    ):
         """Add a new investment or aggregate with existing one"""
         # Check if this investment already exists in the platform
         investments = self.db.query(Investment).filter(
@@ -180,10 +178,10 @@ class HoldingsService:
             Investment.platform == platform,
         )
         if match_symbol and investment_data.symbol:
-            # Serialize planned purchases for this user even when creating the first holding.
-            self.db.query(User.id).filter_by(id=self.user_id).with_for_update().one()
+            # Serialize purchases for this user even when creating the first holding.
+            self.db.query(User.id).filter_by(id=self.user_id).with_for_update().one_or_none()
             existing_investment = investments.filter(
-                func.upper(Investment.symbol) == investment_data.symbol.upper()
+                func.upper(func.trim(Investment.symbol)) == investment_data.symbol.strip().upper()
             ).order_by(Investment.id).first()
         else:
             existing_investment = investments.filter(Investment.name == investment_data.name).first()
@@ -192,7 +190,7 @@ class HoldingsService:
             # Calculate new aggregated values
             old_holdings = existing_investment.holdings
             old_amount_spent = existing_investment.amount_spent
-            if match_symbol and not old_amount_spent:
+            if not old_amount_spent:
                 old_amount_spent = old_holdings * existing_investment.average_buy_price
             
             # Add new holdings and amount spent
@@ -206,7 +204,7 @@ class HoldingsService:
             existing_investment.holdings = new_holdings
             existing_investment.amount_spent = new_amount_spent
             existing_investment.average_buy_price = new_average_buy_price
-            if match_symbol and not existing_investment.current_price:
+            if not existing_investment.current_price and investment_data.current_price > 0:
                 existing_investment.current_price = investment_data.current_price
             existing_investment.last_updated = datetime.utcnow()
             
@@ -214,7 +212,10 @@ class HoldingsService:
             if investment_data.symbol and not existing_investment.symbol:
                 existing_investment.symbol = investment_data.symbol
             
-            self.db.commit()
+            if commit:
+                self.db.commit()
+            else:
+                self.db.flush()
             return existing_investment
         else:
             # Create new investment
@@ -230,8 +231,11 @@ class HoldingsService:
             )
             
             self.db.add(investment)
-            self.db.commit()
-            self.db.refresh(investment)
+            if commit:
+                self.db.commit()
+                self.db.refresh(investment)
+            else:
+                self.db.flush()
             return investment
 
     def update_investment(self, investment_id: int, updates: Dict):
@@ -266,8 +270,27 @@ class HoldingsService:
         self.db.delete(investment)
         self.db.commit()
 
+    @staticmethod
+    def _trading212_config(user: User, account_type: str) -> Dict[str, Any]:
+        preferences = user.preferences or {}
+        account = (preferences.get("trading212_accounts") or {}).get(account_type)
+        if not account and account_type == "isa":
+            account = preferences.get("trading212_sync")
+        return account or {}
+
+    def _guard_connected_platforms(self, *names: str) -> None:
+        # Serialize with imports. A display name currently doubles as the sync key.
+        affected = {name.strip().casefold() for name in names}
+        for account_type, platform in self.TRADING212_PLATFORMS.items():
+            if platform.casefold() not in affected:
+                continue
+            user = self.db.query(User).filter_by(id=self.user_id).populate_existing().with_for_update().one()
+            if self._trading212_config(user, account_type).get("enabled"):
+                raise ValueError(f"{platform} is connected to Trading 212 and cannot be renamed or deleted.")
+
     def rename_platform(self, old_name: str, new_name: str):
         """Rename a platform across investments, cash entries, and preferences"""
+        self._guard_connected_platforms(old_name, new_name)
         # Updates investments
         self.db.query(Investment).filter(
             Investment.user_id == self.user_id,
@@ -296,7 +319,7 @@ class HoldingsService:
                  # Ensure it's a dict copy if it's already a dict (SQLAlchemy MutableDict)
                  prefs = dict(prefs)
 
-            colors = prefs.get('platform_colors', {})
+            colors = dict(prefs.get('platform_colors', {}))
             if old_name in colors:
                 colors[new_name] = colors.pop(old_name)
                 prefs['platform_colors'] = colors
@@ -323,7 +346,7 @@ class HoldingsService:
         else:
             prefs = dict(prefs)
             
-        colors = prefs.get('platform_colors', {})
+        colors = dict(prefs.get('platform_colors', {}))
         colors[platform] = color
         prefs['platform_colors'] = colors
         
@@ -334,6 +357,7 @@ class HoldingsService:
     
     def delete_platform(self, platform_name: str):
         """Delete a platform, its cash balance, and all associated investments"""
+        self._guard_connected_platforms(platform_name)
         # 1. Delete PlatformCash entry
         self.db.query(PlatformCash).filter(
             PlatformCash.user_id == self.user_id,
@@ -354,7 +378,7 @@ class HoldingsService:
         user = self.db.query(User).filter(User.id == self.user_id).first()
         if user and user.preferences:
             prefs = dict(user.preferences)
-            colors = prefs.get('platform_colors', {})
+            colors = dict(prefs.get('platform_colors', {}))
             if platform_name in colors:
                 del colors[platform_name]
                 prefs['platform_colors'] = colors
@@ -409,6 +433,7 @@ class HoldingsService:
         investments = self.db.query(Investment).filter(
             Investment.user_id == self.user_id,
             ~Investment.platform.in_(self.TRADING212_PLATFORMS.values()),
+            Investment.holdings != 0,
         ).all()
         
         updated_count = 0
@@ -423,7 +448,7 @@ class HoldingsService:
         prices = price_fetcher.get_multiple_prices(symbols)
         
         for investment in investments:
-            if investment.symbol and investment.symbol in prices:
+            if investment.symbol and price_fetcher.valid_price(prices.get(investment.symbol)):
                 investment.current_price = prices[investment.symbol]
                 investment.last_updated = datetime.now()
                 updated_count += 1
@@ -446,6 +471,7 @@ class HoldingsService:
         investments = self.db.query(Investment).filter(
             Investment.user_id == self.user_id,
             ~Investment.platform.in_(self.TRADING212_PLATFORMS.values()),
+            Investment.holdings != 0,
         ).all()
         
         # Split investments
@@ -469,35 +495,42 @@ class HoldingsService:
             logger.info(f"HoldingsService: Fetching PREV CLOSE prices for {len(investengine_symbols)} InvestEngine symbols...")
             prices_investengine = await price_fetcher.get_multiple_prices_async(investengine_symbols, use_previous_close=True)
             
-        # 3. Update Investments
-        
-        # Standard
-        for investment in standard_investments:
-             if investment.symbol and investment.symbol in prices_standard:
-                 investment.current_price = prices_standard[investment.symbol]
-                 investment.last_updated = datetime.now()
-                 updated_count += 1
-        
-        # InvestEngine
-        for investment in investengine_investments:
-             if investment.symbol and investment.symbol in prices_investengine:
-                 investment.current_price = prices_investengine[investment.symbol]
-                 investment.last_updated = datetime.now()
-                 updated_count += 1
-                
-        self.db.commit()
-        
-        # 4. Check for staleness
-        from datetime import timedelta
-        stale_threshold = datetime.now() - timedelta(hours=24)
-        stale_count = 0
+        # Never promote an invalid or missing quote to a fresh observation.
+        failed_count = 0
+        failed_symbols = set()
         for investment in investments:
-             if investment.symbol and investment.last_updated and investment.last_updated < stale_threshold:
-                  stale_count += 1
-                  logger.warning(f"HoldingsService: Price for {investment.symbol} ({investment.name}) is stale (last updated {investment.last_updated})")
-                  
+            if not investment.symbol:
+                if not price_fetcher.valid_price(investment.current_price):
+                    failed_count += 1
+                    failed_symbols.add("Unpriced manual holding")
+                continue
+            prices = prices_investengine if investment.platform == 'InvestEngine ISA' else prices_standard
+            price = prices.get(investment.symbol)
+            if not price_fetcher.valid_price(price):
+                failed_count += 1
+                failed_symbols.add(investment.symbol)
+                continue
+            investment.current_price = price
+            investment.last_updated = datetime.utcnow()
+            updated_count += 1
+
+        # Evaluate freshness before commit expires the loaded rows.
+        from datetime import timedelta
+        stale_threshold = datetime.utcnow() - timedelta(hours=24)
+        stale_count = sum(
+            1 for inv in investments
+            if inv.symbol and (not inv.last_updated or inv.last_updated < stale_threshold)
+        )
+        self.db.commit()
+
         logger.info(f"HoldingsService: Updated {updated_count} investments (Std: {len(prices_standard)}, IE: {len(prices_investengine)}). Stale: {stale_count}")
-        return {"status": "success", "updated_count": updated_count, "stale_count": stale_count}
+        return {
+            "status": "partial" if failed_count else "success",
+            "updated_count": updated_count,
+            "stale_count": stale_count,
+            "failed_count": failed_count,
+            "failed_symbols": sorted(failed_symbols),
+        }
                 
     
     def normalize_trading212_ticker(self, ticker: str) -> str:
@@ -521,16 +554,8 @@ class HoldingsService:
         return TICKER_REMAPPING.get(symbol, symbol)
 
     def get_company_name_safe(self, symbol: str, default: str) -> str:
-        """Dynamically fetch company name from Yahoo Finance with fallback"""
-        import yfinance as yf
-        try:
-            # We don't want to block the sync too long, so we try quickly or fall back
-            ticker = yf.Ticker(symbol)
-            # Accessing .info triggers the fetch
-            info = ticker.info 
-            return info.get('longName') or info.get('shortName') or default
-        except Exception:
-            return default
+        """Prefer the broker label without an extra remote lookup per position."""
+        return (default.strip() or symbol) if isinstance(default, str) else symbol
 
     @staticmethod
     def _normalize_trading212_uk_prices(
@@ -574,37 +599,41 @@ class HoldingsService:
         return current_price, average_price
 
     @staticmethod
-    def _validate_trading212_totals(
-        account_summary: Dict[str, Any],
-        positions_value: float,
-        cash_balance: float,
-    ) -> None:
-        """Reject a sync whose normalized values disagree with Trading 212."""
-        investments_summary = account_summary.get('investments') or {}
-        expected_positions = investments_summary.get('currentValue')
-        expected_total = account_summary.get('totalValue')
+    def _broker_number(value: Any) -> float:
+        if isinstance(value, bool):
+            raise ValueError("Invalid Trading 212 amount.")
+        try:
+            number = float(value)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError("Missing or invalid Trading 212 amount.") from exc
+        if not isfinite(number):
+            raise ValueError("Non-finite Trading 212 amount.")
+        return number
 
-        if expected_positions is None and expected_total is not None:
-            expected_positions = float(expected_total) - cash_balance
-
-        comparisons = []
-        if expected_positions is not None:
-            comparisons.append(
-                ('investment value', positions_value, float(expected_positions))
-            )
-        if expected_total is not None:
-            comparisons.append(
-                ('account value', positions_value + cash_balance, float(expected_total))
-            )
-
-        for label, calculated, expected in comparisons:
-            tolerance = max(2.0, abs(expected) * 0.02)
-            if abs(calculated - expected) > tolerance:
-                raise ValueError(
-                    f"Trading 212 {label} validation failed: calculated "
-                    f"£{calculated:,.2f}, account reports £{expected:,.2f}. "
-                    "The previous saved values were kept."
-                )
+    def _trading212_totals(self, summary: Dict[str, Any]) -> tuple[str, float, float]:
+        """Derive independent GBP totals, never infer broker cash from our list of positions."""
+        if not isinstance(summary, dict) or not isinstance(summary.get('id'), (str, int)):
+            raise ValueError("Trading 212 account ID is missing.")
+        account_id = str(summary['id']).strip()
+        if not account_id or isinstance(summary['id'], bool) or summary.get('currency') != 'GBP':
+            raise ValueError("A verified GBP Trading 212 account is required.")
+        total = self._broker_number(summary.get('totalValue'))
+        investments = summary.get('investments')
+        if not isinstance(investments, dict):
+            raise ValueError("Trading 212 investment summary is missing.")
+        positions = self._broker_number(investments.get('currentValue'))
+        if total < 0 or positions < 0:
+            raise ValueError("Invalid Trading 212 account totals.")
+        cash = summary.get('cash')
+        if not isinstance(cash, dict) or not any(
+            cash.get(k) is not None for k in ('availableToTrade', 'inPies', 'reservedForOrders')
+        ):
+            raise ValueError("Trading 212 cash summary is missing.")
+        balance = sum(self._broker_number(cash.get(k, 0))
+                      for k in ('availableToTrade', 'inPies', 'reservedForOrders'))
+        if not isfinite(balance) or abs(positions + balance - total) > 0.02:
+            raise ValueError("Trading 212 account value validation failed. Saved values were kept.")
+        return account_id, positions, balance
 
     async def sync_trading212_investments(
         self,
@@ -612,253 +641,166 @@ class HoldingsService:
         api_secret_key: str,
         account_type: str = 'isa',
         account_summary: Optional[Dict[str, Any]] = None,
+        *,
+        save_credentials: bool = False,
     ) -> Dict[str, Any]:
-        """Sync one account-scoped Trading 212 connection into its platform."""
+        """Validate the broker snapshot in memory before atomically applying one account."""
         from app.services.trading212_service import Trading212Service
         from app.utils.price_fetcher import PriceFetcher
-        import logging
-        logger = logging.getLogger(__name__)
 
         account_type = account_type.strip().lower()
-        target_platform = self.TRADING212_PLATFORMS.get(account_type)
-        if not target_platform:
+        platform = self.TRADING212_PLATFORMS.get(account_type)
+        if not platform:
             raise ValueError("Trading 212 account type must be 'isa' or 'gia'")
 
-        logger.info(f"T212 Sync: Starting {target_platform} upsert sync...")
+        started_at = datetime.utcnow()
         t212 = Trading212Service(api_key_id, api_secret_key)
-        loop = asyncio.get_running_loop()
-        portfolio = await loop.run_in_executor(None, t212.fetch_portfolio)
-
+        portfolio = await asyncio.to_thread(t212.fetch_portfolio)
+        if not isinstance(portfolio, list):
+            raise ValueError("Invalid Trading 212 portfolio.")
         if account_summary is None:
-            try:
-                account_summary = await loop.run_in_executor(None, t212.fetch_account_summary)
-            except ValueError:
-                # The existing ISA integration predates account-summary syncing. Keep it
-                # operational if its old key lacks Account Data permission, while GIA
-                # requires the summary so cash-only accounts still appear correctly.
-                if account_type == 'gia':
-                    raise
-                logger.warning(
-                    "T212 Sync: ISA account summary unavailable; continuing with positions only"
-                )
+            account_summary = await asyncio.to_thread(t212.fetch_account_summary)
+        account_id, expected_positions, cash_balance = self._trading212_totals(account_summary)
+        if not portfolio and expected_positions != 0:
+            raise ValueError("Trading 212 returned no positions for a funded account.")
 
-        logger.info(
-            f"T212 Sync: Fetched {len(portfolio)} {target_platform} positions"
-        )
-
-        # The current Positions API already gives exact account-currency values.
-        # Only call the FX service for legacy USD positions that lack walletImpact.
-        requires_usd_fx = any(
-            not (
-                item.get('_source') == 'positions'
-                and
-                (item.get('walletImpact') or {}).get('currentValue') is not None
-                and (item.get('walletImpact') or {}).get('totalCost') is not None
-            )
-            and (
-                str(item.get('currency', '')).upper() == 'USD'
-                or str(item.get('ticker', '')).endswith('_US_EQ')
-            )
-            for item in portfolio
-        )
-        price_fetcher = PriceFetcher()
-
-        usd_to_gbp = price_fetcher.get_usd_to_gbp_rate() if requires_usd_fx else 1.0
-        if requires_usd_fx:
-            logger.info(f"T212 Sync: USD to GBP rate: {usd_to_gbp}")
-
-        # Normalize the complete response in memory. No database row is touched
-        # until every position has been checked against the account summary.
-        normalized_positions = []
-        synced_positions_value = 0.0
-
+        positions = {}
+        synced_value = 0.0
+        usd_to_gbp = None
         for item in portfolio:
-            raw_ticker = item.get('ticker', '')
-            quantity = float(item.get('quantity', 0))
-            avg_price = float(item.get('averagePrice', 0))
-            current_price = float(item.get('currentPrice', 0))
-            currency = str(item.get('currency') or '').upper()
+            if not isinstance(item, dict) or not isinstance(item.get('ticker'), str):
+                raise ValueError("Missing Trading 212 ticker.")
+            ticker = item['ticker'].strip()
+            symbol = self.remap_ticker(self.normalize_trading212_ticker(ticker)).upper()
+            if not symbol or symbol in positions:
+                raise ValueError("Missing or duplicate Trading 212 symbol.")
+            quantity = self._broker_number(item.get('quantity'))
+            if quantity <= 0:
+                raise ValueError("Trading 212 returned an invalid position quantity.")
 
-            normalized_symbol = self.normalize_trading212_ticker(raw_ticker)
-            final_symbol = self.remap_ticker(normalized_symbol)
-            fallback_name = item.get('name') or final_symbol
-            company_name = self.get_company_name_safe(final_symbol, fallback_name)
-
-            if not currency and raw_ticker.endswith('_US_EQ'):
-                currency = 'USD'
-
-            wallet_impact = item.get('walletImpact') or {}
-            has_exact_wallet_values = (
-                item.get('_source') == 'positions'
-                and wallet_impact.get('currentValue') is not None
-                and wallet_impact.get('totalCost') is not None
-            )
-
-            if has_exact_wallet_values:
-                current_position_value = float(wallet_impact['currentValue'])
-                target_amount_spent = float(wallet_impact['totalCost'])
-                if quantity > 0:
-                    current_price = current_position_value / quantity
-                    avg_price = target_amount_spent / quantity
-            if currency == 'USD':
-                if not has_exact_wallet_values and quantity > 0 and current_price > 0:
-                    current_price *= usd_to_gbp
-                    current_position_value = quantity * current_price
-                    target_amount_spent = current_position_value - float(item.get('ppl', 0))
-                    avg_price = target_amount_spent / quantity
-                elif not has_exact_wallet_values:
-                    current_price *= usd_to_gbp
-                    avg_price *= usd_to_gbp
-                    current_position_value = quantity * current_price
-                    target_amount_spent = quantity * avg_price
-            elif not has_exact_wallet_values:
-                current_price, avg_price = self._normalize_trading212_uk_prices(
-                    current_price,
-                    avg_price,
-                    currency,
-                    final_symbol.endswith('.L'),
-                )
-                current_position_value = quantity * current_price
-                target_amount_spent = quantity * avg_price
+            if item.get('_source') == 'positions':
+                # The current endpoint reports values directly in account currency.
+                wallet = item.get('walletImpact')
+                if not isinstance(wallet, dict) or wallet.get('currency', 'GBP') != 'GBP':
+                    raise ValueError("Trading 212 account-currency position data is missing.")
+                value = self._broker_number(wallet.get('currentValue'))
+                cost = self._broker_number(wallet.get('totalCost'))
             else:
-                # Exact wallet values have already supplied account-currency
-                # current value and cost, regardless of instrument currency.
-                pass
-
-            if quantity < 0 or current_position_value < 0 or target_amount_spent < 0:
-                raise ValueError(
-                    f"Trading 212 returned invalid values for {final_symbol}; "
-                    "the previous saved values were kept."
-                )
-
-            synced_positions_value += current_position_value
-            normalized_positions.append({
-                'symbol': final_symbol,
-                'name': company_name,
-                'holdings': quantity,
-                'average_buy_price': avg_price,
-                'amount_spent': target_amount_spent,
-                'current_price': current_price,
-            })
-
-        # Work out cash before validation, but still do not mutate the database.
-        cash_balance = None
-        account_id = None
-        if account_summary:
-            account_id = str(account_summary['id'])
-            cash_summary = account_summary.get('cash') or {}
-            explicit_cash_values = [
-                cash_summary.get('availableToTrade'),
-                cash_summary.get('inPies'),
-                cash_summary.get('reservedForOrders'),
-            ]
-            if any(value is not None for value in explicit_cash_values):
-                cash_balance = sum(float(value or 0.0) for value in explicit_cash_values)
-            else:
-                account_total = float(account_summary.get('totalValue') or 0.0)
-                cash_balance = max(account_total - synced_positions_value, 0.0)
-
-            self._validate_trading212_totals(
-                account_summary,
-                synced_positions_value,
-                cash_balance,
-            )
-
-        existing_investments = self.db.query(Investment).filter(
-            Investment.user_id == self.user_id,
-            Investment.platform == target_platform,
-        ).all()
-        existing_by_symbol = {
-            investment.symbol: investment
-            for investment in existing_investments
-            if investment.symbol
-        }
-        logger.info(
-            f"T212 Sync: Validated account totals; applying {len(normalized_positions)} "
-            f"positions over {len(existing_investments)} existing rows"
-        )
-
-        incoming_symbols = {position['symbol'] for position in normalized_positions}
-        added_count = 0
-        updated_count = 0
-        unchanged_count = 0
-        deleted_count = 0
-
-        try:
-            for position in normalized_positions:
-                existing = existing_by_symbol.get(position['symbol'])
-                if existing:
-                    changed = (
-                        abs(existing.holdings - position['holdings']) > 0.0001
-                        or abs(existing.amount_spent - position['amount_spent']) > 0.01
-                        or abs(existing.current_price - position['current_price']) > 0.0001
-                        or existing.name != position['name']
+                price = self._broker_number(item.get('currentPrice'))
+                currency = str(item.get('currency') or '').upper()
+                if currency == 'USD' or (not currency and ticker.endswith('_US_EQ')):
+                    if usd_to_gbp is None:
+                        usd_to_gbp = await asyncio.to_thread(PriceFetcher().get_usd_to_gbp_rate)
+                    if not PriceFetcher.valid_price(usd_to_gbp):
+                        raise ValueError("Cannot verify Trading 212 values without a USD/GBP rate.")
+                    value = quantity * price * usd_to_gbp
+                    cost = value - self._broker_number(item.get('ppl'))
+                else:
+                    if currency not in {'GBP', 'GBX', 'GBPENCE'} and not (
+                        not currency and symbol.endswith('.L')
+                    ):
+                        raise ValueError("Unsupported Trading 212 instrument currency.")
+                    price, average = self._normalize_trading212_uk_prices(
+                        price, self._broker_number(item.get('averagePrice')), currency,
+                        symbol.endswith('.L'),
                     )
-                    if changed:
-                        existing.holdings = position['holdings']
-                        existing.average_buy_price = position['average_buy_price']
-                        existing.amount_spent = position['amount_spent']
-                        existing.current_price = position['current_price']
-                        existing.name = position['name']
-                        existing.last_updated = datetime.utcnow()
-                        updated_count += 1
+                    value, cost = quantity * price, quantity * average
+
+            if not all(isfinite(v) for v in (value, cost, value / quantity, cost / quantity)) or value <= 0 or cost < 0:
+                raise ValueError("Trading 212 returned an invalid price or cost.")
+            synced_value += value
+            positions[symbol] = {
+                "symbol": symbol,
+                "name": self.get_company_name_safe(symbol, item.get('name') or symbol),
+                "holdings": quantity,
+                "average_buy_price": cost / quantity,
+                "amount_spent": cost,
+                "current_price": value / quantity,
+            }
+
+        with self.db.begin_nested():
+            # Serialize all writers for this user, including simultaneous first imports.
+            user = self.db.query(User).filter_by(id=self.user_id).populate_existing().with_for_update().one()
+            config = self._trading212_config(user, account_type)
+            expected_id = config.get('account_id')
+            if expected_id is not None and str(expected_id) != account_id:
+                raise ValueError("The Trading 212 account ID changed. Saved values were kept.")
+            other_type = 'gia' if account_type == 'isa' else 'isa'
+            other = self._trading212_config(user, other_type)
+            if other.get('enabled') and str(other.get('account_id')) == account_id:
+                raise ValueError("That Trading 212 account is already connected under the other account type.")
+            if other.get('enabled') and other.get('account_id') is None:
+                credentials = self.get_trading212_credentials(other_type)
+                if (not credentials or credentials['api_key_id'] == api_key_id.strip()
+                        or (save_credentials and not expected_id and not config.get("enabled"))):
+                    raise ValueError("Verify the other Trading 212 connection before linking this account.")
+
+            cash = self.db.query(PlatformCash).filter_by(
+                user_id=self.user_id, platform=platform,
+            ).populate_existing().with_for_update().one_or_none()
+            if cash and cash.last_updated and cash.last_updated > started_at:
+                raise ValueError("A newer Trading 212 sync already finished. Retry later.")
+
+            rows = self.db.query(Investment).filter_by(
+                user_id=self.user_id, platform=platform,
+            ).populate_existing().with_for_update().all()
+            existing = {(row.symbol or '').strip().upper(): row for row in rows}
+            if not all(existing) or len(existing) != len(rows):
+                raise ValueError("Resolve missing or duplicate symbols before syncing this account.")
+
+            removed = existing.keys() - positions.keys()
+            # Permit ordinary intraday price movement. Replacing a position set
+            # with fewer symbols requires agreement down to rounding differences.
+            tolerance = 0.01 * max(1, len(positions)) if removed else max(2.0, expected_positions * 0.02)
+            if abs(synced_value - expected_positions) > tolerance or (positions and expected_positions == 0):
+                raise ValueError("Trading 212 investment value validation failed. Saved values were kept.")
+
+            updated = added = unchanged = 0
+            now = datetime.utcnow()
+            for symbol, fields in positions.items():
+                row = existing.get(symbol)
+                if row is None:
+                    self.db.add(Investment(user_id=self.user_id, platform=platform, **fields))
+                    added += 1
+                else:
+                    if fields['name'] == symbol and row.name:
+                        fields['name'] = row.name
+                    if any(getattr(row, key) != value for key, value in fields.items()):
+                        for key, value in fields.items():
+                            setattr(row, key, value)
+                        updated += 1
                     else:
-                        unchanged_count += 1
-                else:
-                    self.db.add(Investment(
-                        user_id=self.user_id,
-                        platform=target_platform,
-                        name=position['name'],
-                        symbol=position['symbol'],
-                        holdings=position['holdings'],
-                        average_buy_price=position['average_buy_price'],
-                        amount_spent=position['amount_spent'],
-                        current_price=position['current_price'],
-                    ))
-                    added_count += 1
-
-            for symbol, investment in existing_by_symbol.items():
-                if symbol not in incoming_symbols:
-                    self.db.delete(investment)
-                    deleted_count += 1
-
-            if cash_balance is not None:
-                cash_entry = self.db.query(PlatformCash).filter(
-                    PlatformCash.user_id == self.user_id,
-                    PlatformCash.platform == target_platform,
-                ).first()
-                if cash_entry:
-                    cash_entry.cash_balance = cash_balance
-                    cash_entry.last_updated = datetime.utcnow()
-                else:
-                    self.db.add(PlatformCash(
-                        user_id=self.user_id,
-                        platform=target_platform,
-                        cash_balance=cash_balance,
-                    ))
-
+                        unchanged += 1
+                    row.last_updated = now
+            for symbol in removed:
+                self.db.delete(existing[symbol])
+            if cash is None:
+                cash = PlatformCash(user_id=self.user_id, platform=platform)
+                self.db.add(cash)
+            cash.cash_balance = cash_balance
+            cash.last_updated = now
+            if save_credentials or (config.get('enabled') and expected_id is None):
+                self.save_trading212_credentials(
+                    api_key_id.strip(), api_secret_key.strip(), account_type, account_id,
+                    commit=False,
+                )
+        try:
             self.db.commit()
         except Exception:
             self.db.rollback()
             raise
-        
-        logger.info(
-            f"T212 Sync: Complete. "
-            f"Added={added_count}, Updated={updated_count}, "
-            f"Unchanged={unchanged_count}, Deleted={deleted_count}"
-        )
-        
+
         return {
             "status": "success",
-            "message": f"Synced {len(portfolio)} positions into {target_platform}",
-            "platform": target_platform,
+            "message": f"Synced {len(positions)} positions into {platform}",
+            "platform": platform,
             "account_type": account_type,
             "account_id": account_id,
             "cash_balance": cash_balance,
-            "added": added_count,
-            "updated": updated_count,
-            "unchanged": unchanged_count,
-            "deleted": deleted_count
+            "added": added,
+            "updated": updated,
+            "unchanged": unchanged,
+            "deleted": len(removed),
         }
 
     def save_trading212_credentials(
@@ -867,6 +809,8 @@ class HoldingsService:
         api_secret_key: str,
         account_type: str = 'isa',
         account_id: Optional[str] = None,
+        *,
+        commit: bool = True,
     ) -> bool:
         """Encrypt and save one account-scoped Trading 212 connection."""
         from app.utils.security import encrypt_value
@@ -908,8 +852,8 @@ class HoldingsService:
         user.preferences = prefs
         flag_modified(user, "preferences")
         
-        self.db.commit()
-        logger.info(f"T212 Save: {platform} credentials saved for user {self.user_id}")
+        if commit:
+            self.db.commit()
         return True
 
     def get_trading212_credentials(
@@ -932,13 +876,7 @@ class HoldingsService:
         if not platform:
             return None
 
-        prefs = user.preferences
-        accounts = prefs.get('trading212_accounts') or {}
-        t212_config = accounts.get(account_type)
-
-        # Backward compatibility: production currently stores the ISA here.
-        if not t212_config and account_type == 'isa':
-            t212_config = prefs.get('trading212_sync')
+        t212_config = self._trading212_config(user, account_type)
         
         if not t212_config:
             logger.debug("T212 Creds: No trading212_sync config found")
@@ -948,16 +886,20 @@ class HoldingsService:
             return None
             
         try:
+            key_id = decrypt_value(t212_config.get('api_key_id_enc'))
+            secret = decrypt_value(t212_config.get('api_secret_key_enc'))
+            if not key_id or not secret:
+                return None
             return {
-                "api_key_id": decrypt_value(t212_config.get('api_key_id_enc')),
-                "api_secret_key": decrypt_value(t212_config.get('api_secret_key_enc')),
+                "api_key_id": key_id,
+                "api_secret_key": secret,
                 "account_type": account_type,
                 "platform": platform,
                 "account_id": t212_config.get('account_id'),
                 "updated_at": t212_config.get('updated_at'),
             }
         except Exception as e:
-            logger.error(f"T212 Creds: Decryption failed: {e}")
+            logger.error("T212 credential decryption failed (%s)", type(e).__name__)
             return None
 
     def get_trading212_connections(self) -> List[Dict[str, Any]]:
@@ -968,3 +910,14 @@ class HoldingsService:
             if credentials:
                 connections.append(credentials)
         return connections
+
+    def unavailable_trading212_platforms(self, connections: List[Dict[str, Any]]) -> List[str]:
+        """Report enabled connections whose stored credentials could not be read."""
+        user = self.db.get(User, self.user_id)
+        if not user:
+            return []
+        available = {connection["account_type"] for connection in connections}
+        return [
+            platform for kind, platform in self.TRADING212_PLATFORMS.items()
+            if kind not in available and self._trading212_config(user, kind).get("enabled")
+        ]

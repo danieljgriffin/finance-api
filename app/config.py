@@ -7,7 +7,7 @@ class Settings(BaseSettings):
     SECRET_KEY: str = os.getenv("SECRET_KEY", "dev-secret-key")
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
-    API_TOKEN: str = os.getenv("PERSONAL_API_TOKEN", "dev-token-123")  # Default to dev token if missing to prevent 500s
+    API_TOKEN: str = os.getenv("PERSONAL_API_TOKEN", "")
     ENABLE_SCHEDULER: bool = os.getenv("ENABLE_SCHEDULER", "true").lower() in {"1", "true", "yes", "on"}
     ENABLE_REMOTE_DATA: bool = os.getenv("ENABLE_REMOTE_DATA", "false").lower() in {"1", "true", "yes", "on"}
 

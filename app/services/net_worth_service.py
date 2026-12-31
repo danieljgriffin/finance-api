@@ -5,12 +5,18 @@ from app.models import (
     DailyNetWorthSnapshot,
     PortfolioCashFlow,
     IncomeData,
+    PlatformCash,
 )
 from app.services.holdings_service import HoldingsService
 from app.utils.portfolio import is_standalone_cash_platform
 from datetime import datetime, timedelta, date
 from typing import Dict, Any, List, Optional
-import calendar
+from app.services.portfolio_returns import (
+    FORWARD_START, ONE_DAY, CashFlow, Valuation, calculate_period_return,
+    closing_portfolio_value, portfolio_value,
+)
+from app.utils.reporting import reporting_day, utc_start
+
 
 class NetWorthService:
     def __init__(self, db: Session, user_id: int):
@@ -22,6 +28,9 @@ class NetWorthService:
         """Calculate total value for each platform - SINGLE SOURCE OF TRUTH"""
         investments_data = self.holdings_service.get_investments_by_platform()
         
+        cash = dict(self.db.query(PlatformCash.platform, PlatformCash.cash_balance).filter(
+            PlatformCash.user_id == self.user_id
+        ).all())
         platform_totals = {}
         
         for platform, investments in investments_data.items():
@@ -38,10 +47,10 @@ class NetWorthService:
                 )
             
             # Add cash balance for this platform
-            platform_total += self.holdings_service.get_platform_cash(platform)
+            platform_total += cash.get(platform) or 0.0
             
-            # Only include platforms with value
-            if platform_total > 0:
+            # A known zero after the last withdrawal is different from no data.
+            if platform_total != 0 or platform in cash or investments:
                 platform_totals[platform] = platform_total
         
         return platform_totals
@@ -123,12 +132,17 @@ class NetWorthService:
     def get_portfolio_performance(
         self,
         platform_totals: Optional[Dict[str, float]] = None,
-    ) -> Dict[str, Dict[str, float]]:
-        """Cash-flow-adjusted month and year performance for investment platforms."""
-        today = date.today()
+        today: Optional[date] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Use dated activity for both periods from the UK 2027 cutover."""
+        today = today or reporting_day()
         month_start = date(today.year, today.month, 1)
         year_start = date(today.year, 1, 1)
         totals = platform_totals if platform_totals is not None else self.calculate_platform_totals()
+        if today >= FORWARD_START:
+            return self._daily_performance(today, year_start, month_start, totals)
+
+        # Preserve the pre-cutover calculation for legacy annual totals.
         current_value = self._portfolio_value_from_breakdown(totals)
 
         month_contributions = self._sum_performance_flows(
@@ -147,7 +161,7 @@ class NetWorthService:
             'withdrawal', year_start, today
         )
 
-        return {
+        legacy = {
             "month": self._performance_period(
                 self._get_period_start_portfolio_value(month_start),
                 current_value,
@@ -162,44 +176,100 @@ class NetWorthService:
             ),
         }
 
-    def _parse_month(self, month_str: str) -> int:
-        """Helper to parse month string like 'January', 'Jan', '1st Jan' to 1-12"""
-        month_str = month_str.replace("1st ", "").strip()
-        month_map = {m: i for i, m in enumerate(calendar.month_abbr) if i}
-        full_month_map = {m: i for i, m in enumerate(calendar.month_name) if i}
-        
-        if month_str in month_map:
-            return month_map[month_str]
-        if month_str in full_month_map:
-            return full_month_map[month_str]
-        
-        # Fallback/Edge cases from legacy data
-        legacy_map = {
-            'Jan': 1, 'Feb': 2, 'Mar': 3, 'Apr': 4, 'May': 5, 'Jun': 6,
-            'Jul': 7, 'Aug': 8, 'Sep': 9, 'Oct': 10, 'Nov': 11, 'Dec': 12,
-            '31st Dec': 12 # Treat as Dec
+        for result in legacy.values():
+            result.update(status="estimated", reasons=["legacy_annual_totals"])
+        return legacy
+
+    @staticmethod
+    def _close_value(row: DailyNetWorthSnapshot) -> Optional[float]:
+        return closing_portfolio_value(
+            row.snapshot_date, row.created_at, row.total_amount, row.assets_breakdown,
+        )
+
+    def last_daily_close(self, today: date) -> Optional[date]:
+        """Scheduler health must not report a rejected opening as a good close."""
+        rows = self.db.query(DailyNetWorthSnapshot).filter(
+            DailyNetWorthSnapshot.user_id == self.user_id,
+            DailyNetWorthSnapshot.snapshot_date < today,
+        ).order_by(DailyNetWorthSnapshot.snapshot_date.desc()).yield_per(31)
+        for row in rows:
+            if row.snapshot_date < FORWARD_START - ONE_DAY or self._close_value(row) is not None:
+                return row.snapshot_date
+        return None
+
+    def _daily_performance(self, today, year_start, month_start, totals):
+        rows = self.db.query(DailyNetWorthSnapshot).filter(
+            DailyNetWorthSnapshot.user_id == self.user_id,
+            DailyNetWorthSnapshot.snapshot_date >= year_start - ONE_DAY,
+            DailyNetWorthSnapshot.snapshot_date < today,
+        ).all()
+        closes = {row.snapshot_date: Valuation(row.snapshot_date, self._close_value(row))
+                  for row in rows}
+        closes[today] = Valuation(today, portfolio_value(totals))
+        events = self.db.query(
+            PortfolioCashFlow.effective_date, PortfolioCashFlow.amount, PortfolioCashFlow.flow_type,
+        ).filter(
+            PortfolioCashFlow.user_id == self.user_id,
+            PortfolioCashFlow.effective_date.between(year_start, today),
+            PortfolioCashFlow.flow_type.in_(("contribution", "withdrawal")),
+        ).all()
+        flows = [CashFlow(*event) for event in events]
+
+        return {
+            key: calculate_period_return(
+                start, today, closes.get(start - timedelta(days=1)), closes.values(), flows,
+            )
+            for key, start in (("month", month_start), ("year", year_start))
         }
-        if "31st Dec" in month_str:
-            return 12
-            
-        return legacy_map.get(month_str, datetime.now().month)
+
+    def _monthly_records(
+        self, start: date = date.min, end: Optional[date] = None,
+    ) -> List[MonthlyFinancialRecord]:
+        """Chronological openings, without side effects on a read.
+
+        Through 2026 the tracker table is authoritative. From January 2027 a
+        saved first-of-month row is just a cache. Project from the same prior
+        UK close as Return, even before the scheduler runs or after importing
+        a legacy first-visit row. Missing or invalid closes stay missing.
+        """
+        end = end or reporting_day()
+        records = []
+        if start < FORWARD_START:
+            records = self.db.query(MonthlyFinancialRecord).filter(
+                MonthlyFinancialRecord.user_id == self.user_id,
+                MonthlyFinancialRecord.period_date.between(start, min(end, FORWARD_START - ONE_DAY)),
+            ).order_by(MonthlyFinancialRecord.period_date.asc()).all()
+        # Fetch just the relevant month-ends in one query, not all daily history.
+        day = max(start, FORWARD_START).replace(day=1)
+        month_ends = []
+        while day <= end:
+            if day >= start:
+                month_ends.append(day - ONE_DAY)
+            day = (day + timedelta(days=32)).replace(day=1)
+        if month_ends:
+            rows = self.db.query(DailyNetWorthSnapshot).filter(
+                DailyNetWorthSnapshot.user_id == self.user_id,
+                DailyNetWorthSnapshot.snapshot_date.in_(month_ends),
+            ).order_by(DailyNetWorthSnapshot.snapshot_date.asc()).all()
+            for row in rows:
+                if self._close_value(row) is not None:
+                    records.append(MonthlyFinancialRecord(
+                        user_id=self.user_id, period_date=row.snapshot_date + ONE_DAY,
+                        net_worth=row.total_amount, details=row.assets_breakdown,
+                    ))
+        return records
+
+    def _monthly_history(self, start: date = date.min, end: Optional[date] = None) -> List[Dict[str, Any]]:
+        return [{
+            "date": row.period_date.isoformat(),
+            "value": row.net_worth,
+            "platform_breakdown": row.details,
+        } for row in self._monthly_records(start, end)]
 
     def get_networth_history(self, year: Optional[int] = None, months: Optional[int] = None) -> List[Dict[str, Any]]:
         """Get networth data history."""
-        
-        # If specific year requested, query MonthlyFinancialRecord
         if year:
-            records = self.db.query(MonthlyFinancialRecord).filter(
-                MonthlyFinancialRecord.user_id == self.user_id,
-                MonthlyFinancialRecord.period_date >= date(year, 1, 1),
-                MonthlyFinancialRecord.period_date <= date(year, 12, 31)
-            ).order_by(MonthlyFinancialRecord.period_date.asc()).all()
-            
-            return [{
-                "date": r.period_date.strftime("%Y-%m-%d"),
-                "value": r.net_worth,
-                "platform_breakdown": r.details
-            } for r in records]
+            return self._monthly_history(date(year, 1, 1), min(date(year, 12, 31), reporting_day()))
 
         # If recent months requested (e.g. for chart daily view)
         if months:
@@ -211,15 +281,7 @@ class NetWorthService:
             
             # If no detailed snapshots, fallback to monthly records
             if not snapshots:
-                records = self.db.query(MonthlyFinancialRecord).filter(
-                    MonthlyFinancialRecord.user_id == self.user_id,
-                    MonthlyFinancialRecord.period_date >= start_date.date()
-                ).order_by(MonthlyFinancialRecord.period_date.asc()).all()
-                return [{
-                    "date": r.period_date.strftime("%Y-%m-%d"),
-                    "value": r.net_worth,
-                    "platform_breakdown": r.details
-                } for r in records]
+                return self._monthly_history(start_date.date())
 
             return [{
                 "date": s.timestamp.isoformat(),
@@ -227,69 +289,21 @@ class NetWorthService:
                 "platform_breakdown": s.assets_breakdown
             } for s in snapshots]
 
-        # Default all time monthly
-        records = self.db.query(MonthlyFinancialRecord).filter(
-            MonthlyFinancialRecord.user_id == self.user_id
-        ).order_by(MonthlyFinancialRecord.period_date.asc()).all()
-        
-        return [{
-            "date": r.period_date.strftime("%Y-%m-%d"),
-            "value": r.net_worth,
-            "platform_breakdown": r.details
-        } for r in records]
+        return self._monthly_history()
 
-    def save_networth_snapshot(self, year: int, month: str):
-        """
-        Take a snapshot of current net worth and save it as a MonthlyFinancialRecord.
-        Typically called "saving month end" or "starting month".
-        """
-        platform_totals = self.calculate_platform_totals()
-        total_networth = sum(platform_totals.values())
-        
-        month_num = self._parse_month(month)
-        
-        # We store it as the 1st of the month
-        period_date = date(year, month_num, 1)
-        
-        record = self.db.query(MonthlyFinancialRecord).filter(
-            MonthlyFinancialRecord.user_id == self.user_id,
-            MonthlyFinancialRecord.period_date == period_date
-        ).first()
-        
-        if record:
-            record.details = platform_totals
-            record.net_worth = total_networth
-        else:
-            record = MonthlyFinancialRecord(
-                user_id=self.user_id,
-                period_date=period_date,
-                net_worth=total_networth,
-                details=platform_totals
-            )
-            self.db.add(record)
-        
-        self.db.commit()
-        return record
+    def monthly_opening(self, start: date) -> Optional[MonthlyFinancialRecord]:
+        records = self._monthly_records(start, start)
+        return records[0] if records else None
 
-    def _ensure_current_month_snapshot(self):
-        """Helper: Ensure a snapshot exists for the 1st of the current month.
-        
-        Records the ACTUAL current portfolio values as the baseline for the month.
-        This is called lazily — on the first request after a new month starts.
-        Month-over-month changes are calculated as: live_value - month_start_baseline.
-        """
-        today = date.today()
-        current_month_start = date(today.year, today.month, 1)
-        
-        current_record = self.db.query(MonthlyFinancialRecord).filter(
-            MonthlyFinancialRecord.user_id == self.user_id,
-            MonthlyFinancialRecord.period_date == current_month_start
-        ).first()
-        
-        if not current_record:
-            # Record actual current values as the baseline for this month
-            month_name_str = calendar.month_name[today.month]
-            self.save_networth_snapshot(today.year, month_name_str)
+    def save_monthly_opening(self, today: date) -> Optional[MonthlyFinancialRecord]:
+        """Called by the scheduler. Existing and legacy records are immutable."""
+        opening = self.monthly_opening(today.replace(day=1))
+        if opening is not None and opening.id is None and not self.db.query(
+            MonthlyFinancialRecord.id
+        ).filter_by(user_id=self.user_id, period_date=opening.period_date).first():
+            self.db.add(opening)
+            self.db.flush()
+        return opening
 
     def get_dashboard_summary(self) -> Dict[str, Any]:
         """
@@ -299,10 +313,7 @@ class NetWorthService:
         - This Year Change (vs start of year)
         - Platform Breakdown with Monthly Change
         """
-        # Ensure we have a baseline for this month so 'Month Change' is valid
-        self._ensure_current_month_snapshot()
-
-        current_date = date.today()
+        current_date = reporting_day()
         current_month_start = date(current_date.year, current_date.month, 1)
         current_year_start = date(current_date.year, 1, 1)
         
@@ -310,47 +321,41 @@ class NetWorthService:
         platform_totals = self.calculate_platform_totals()
         total_networth = sum(platform_totals.values())
         
-        # 2. Get comparative data points
-        # For Month Change, use the snapshot taken at the start of the current month
-        month_start_record = self.db.query(MonthlyFinancialRecord).filter(
-            MonthlyFinancialRecord.user_id == self.user_id,
-            MonthlyFinancialRecord.period_date == current_month_start
-        ).first()
-        
-        # Start of Year Record
-        year_start_record = self.db.query(MonthlyFinancialRecord).filter(
-            MonthlyFinancialRecord.user_id == self.user_id,
-            MonthlyFinancialRecord.period_date == current_year_start
-        ).first()
-        
+        month_start_record = self.monthly_opening(current_month_start)
+        year_start_record = (month_start_record if current_year_start == current_month_start
+                             else self.monthly_opening(current_year_start))
+
         # 3. Calculate Month Change
         month_change_amount = 0.0
-        month_change_percent = 0.0
+        # A known zero opening supports a pound change but has no growth rate.
+        month_change_percent = None if current_date >= FORWARD_START else 0.0
         month_start_platform_data = {}
         
         if month_start_record:
             month_start_total = month_start_record.net_worth
             month_start_platform_data = month_start_record.details or {}
+            month_change_amount = total_networth - month_start_total
             if month_start_total > 0:
-                month_change_amount = total_networth - month_start_total
                 month_change_percent = (month_change_amount / month_start_total) * 100
         
         # 4. Calculate Year Change
         year_change_amount = 0.0
-        year_change_percent = 0.0
+        year_change_percent = None if current_date >= FORWARD_START else 0.0
         
         if year_start_record:
             year_start_total = year_start_record.net_worth
+            year_change_amount = total_networth - year_start_total
             if year_start_total > 0:
-                year_change_amount = total_networth - year_start_total
                 year_change_percent = (year_change_amount / year_start_total) * 100
                 
         # 5. Calculate Platform Monthly Changes
         platforms_summary = []
         for platform, value in platform_totals.items():
             prev_value = month_start_platform_data.get(platform, 0.0)
-            change = value - prev_value
-            percent = (change / prev_value * 100) if prev_value > 0 else 0.0
+            change = value - prev_value if month_start_record else 0.0
+            percent = (change / prev_value * 100) if prev_value > 0 else (
+                None if current_date >= FORWARD_START else 0.0
+            )
             
             platforms_summary.append({
                 "platform": platform,
@@ -377,34 +382,37 @@ class NetWorthService:
             },
             "platform_breakdown": platform_totals,
             "platforms": platforms_summary,
-            "portfolio_performance": self.get_portfolio_performance(platform_totals),
+            "month_change_available": month_start_record is not None,
+            "year_change_available": year_start_record is not None,
+            "portfolio_performance": self.get_portfolio_performance(platform_totals, current_date),
         }
 
     def get_monthly_tracker_data(self) -> List[Dict[str, Any]]:
         """
         Get data for the Month/Year tracker page.
         Returns list of monthly snapshots with MoM differences.
-        Auto-generates snapshot for the current month if missing (Lazy Initialization).
+        Legacy records are never created or rewritten by a read.
         """
-        # 1. Check/Create Current Month Record
-        self._ensure_current_month_snapshot()
-        
-        # 2. Fetch All Records (including the potentially just-created one)
-        records = self.db.query(MonthlyFinancialRecord).filter(
-            MonthlyFinancialRecord.user_id == self.user_id
-        ).order_by(MonthlyFinancialRecord.period_date.desc()).all()
-        
+        records = self._monthly_records()
+        records.reverse()
+
         result = []
         for i, record in enumerate(records):
             # Calculate difference from previous month (next item in list since desc sort)
             prev_record = records[i+1] if i + 1 < len(records) else None
             
-            diff_amount = 0.0
-            diff_percent = 0.0
+            # A missing comparison is different from a genuine flat month.
+            forward = record.period_date >= FORWARD_START
+            diff_amount = None if forward else 0.0
+            diff_percent = None if forward else 0.0
             
-            if prev_record and prev_record.net_worth > 0:
+            if (prev_record and record.period_date >= FORWARD_START
+                    and prev_record.period_date != (record.period_date - timedelta(days=1)).replace(day=1)):
+                prev_record = None
+            if prev_record and (forward or prev_record.net_worth > 0):
                 diff_amount = record.net_worth - prev_record.net_worth
-                diff_percent = (diff_amount / prev_record.net_worth) * 100
+                if prev_record.net_worth > 0:
+                    diff_percent = (diff_amount / prev_record.net_worth) * 100
             
             # Legacy format support for frontend: year, month string
             # We can convert date back to legacy format "Jan", "Feb" etc
@@ -477,19 +485,31 @@ class NetWorthService:
 
         # --- YTD: Daily resolution from DailyNetWorthSnapshot ---
         if period == 'YTD':
-            start_date = datetime(now.year, 1, 1).date()
+            today = reporting_day()
+            start_date = today.replace(month=1, day=1)
             
             daily_records = self.db.query(DailyNetWorthSnapshot).filter(
                 DailyNetWorthSnapshot.user_id == self.user_id,
-                DailyNetWorthSnapshot.snapshot_date >= start_date
+                DailyNetWorthSnapshot.snapshot_date.between(start_date, today),
             ).order_by(DailyNetWorthSnapshot.snapshot_date.asc()).all()
             
-            if daily_records:
-                return [{
-                    "date": r.snapshot_date.strftime("%Y-%m-%d"),
-                    "value": r.total_amount,
-                    "platform_breakdown": r.assets_breakdown
-                } for r in daily_records]
+            points = [{
+                "date": r.snapshot_date.isoformat(),
+                "value": r.total_amount,
+                "platform_breakdown": r.assets_breakdown
+            } for r in daily_records if today < FORWARD_START or self._close_value(r) is not None]
+            # Today's latest real observation stays visible before the close window.
+            if not points or points[-1]["date"] != today.isoformat():
+                latest = self.db.query(NetWorthSnapshot).filter(
+                    NetWorthSnapshot.user_id == self.user_id,
+                    NetWorthSnapshot.timestamp >= utc_start(today),
+                    NetWorthSnapshot.timestamp < utc_start(today + timedelta(days=1)),
+                ).order_by(NetWorthSnapshot.timestamp.desc()).first()
+                if latest:
+                    points.append({"date": today.isoformat(), "value": latest.total_amount,
+                                   "platform_breakdown": latest.assets_breakdown})
+            if points or today >= FORWARD_START:
+                return points
         
         # --- Monthly Resolution for 6M, 1Y, MAX ---
         if period == '6M':
@@ -500,16 +520,7 @@ class NetWorthService:
             # Default 1Y (also fallback for YTD if no daily data)
             start_date = (now - timedelta(days=365)).date()
         
-        records = self.db.query(MonthlyFinancialRecord).filter(
-            MonthlyFinancialRecord.user_id == self.user_id,
-            MonthlyFinancialRecord.period_date >= start_date
-        ).order_by(MonthlyFinancialRecord.period_date.asc()).all()
-        
-        return [{
-            "date": r.period_date.strftime("%Y-%m-%d"),
-            "value": r.net_worth,
-            "platform_breakdown": r.details
-        } for r in records]
+        return self._monthly_history(start_date)
 
     def _sample_data(self, data: List[Dict], interval: timedelta) -> List[Dict]:
         """Helper to sample time series data"""

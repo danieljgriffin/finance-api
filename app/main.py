@@ -1,7 +1,25 @@
-from fastapi import FastAPI
+import os
+import re
+import secrets
+from fastapi import FastAPI, Depends
+from app.dependencies import get_current_user_id
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.database import engine, Base
+
+# Reject broken production settings before any database action. Test and
+# developer processes can use their own explicitly supplied isolated settings.
+def validate_render_runtime(config):
+    if not config.API_TOKEN.strip():
+        raise RuntimeError("A private API token is required on Render.")
+    if not config.DATABASE_URL.startswith(("postgres://", "postgresql://", "postgresql+")):
+        raise RuntimeError("WORTH on Render needs PostgreSQL.")
+    if config.ENVIRONMENT.strip().lower() in {"local", "demo", "testing", "test"}:
+        raise RuntimeError("Local mode is unavailable on Render.")
+
+
+if os.getenv("RENDER", "").lower() == "true":
+    validate_render_runtime(settings)
 
 # Import all models so they register with Base.metadata before create_all
 import app.models  # noqa: F401
@@ -11,7 +29,7 @@ if settings.ENVIRONMENT != "testing":
     Base.metadata.create_all(bind=engine)
 
 app = FastAPI(
-    title="Finance API",
+    title="WORTH API",
     description="Backend API for Personal Finance Tracker",
     version="1.0.0"
 )
@@ -33,7 +51,7 @@ async def bearer_token_auth(request: Request, call_next):
 
     TOKEN = settings.API_TOKEN
     auth = request.headers.get("authorization", "")
-    if auth != f"Bearer {TOKEN}":
+    if not TOKEN.strip() or not secrets.compare_digest(auth.encode(), f"Bearer {TOKEN}".encode()):
         return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
 
     return await call_next(request)
@@ -59,15 +77,21 @@ def health_check():
     Health check endpoint that does not touch the DB.
     Useful for scale-to-zero platforms like Render.
     """
-    return {"status": "healthy"}
+    result = {"status": "healthy"}
+    commit = os.getenv("RENDER_GIT_COMMIT", "")
+    if re.fullmatch(r"[0-9a-fA-F]{8,64}", commit):
+        result["release"] = commit[:8]
+    return result
 
 # Import and include routers
-from app.routers import net_worth, holdings, goals, cashflow, analytics, crypto, finance_plan
+from app.routers import net_worth, holdings, goals, cashflow, analytics, crypto, monthly_plan, finance_plan, banks
 
 app.include_router(net_worth.router)
 app.include_router(holdings.router)
 app.include_router(goals.router)
 app.include_router(cashflow.router)
+app.include_router(banks.router)
+app.include_router(monthly_plan.router)
 app.include_router(finance_plan.router)
 app.include_router(analytics.router)
 app.include_router(crypto.router)
@@ -95,6 +119,8 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=_logging_handlers,
 )
+# httpx INFO can include full wallet lookup URLs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 # Global status for health check
@@ -107,95 +133,80 @@ scheduler_status = {
     "last_successful_price_update": None
 }
 
-async def run_scheduler():
-    """Background task to take net worth snapshots every 5 minutes, aligned to the clock"""
-    
-    logger.info("Scheduler: Started. Waiting for next 5-minute alignment...")
-    
-    # Track previous update to prevent double firing if clock skews
-    last_processed_minute = -1
+app.state.scheduler_status = scheduler_status
 
-    while True:
+
+async def refresh_and_capture(db, status):
+    """Refresh sources independently. A partial valuation cannot seal a day."""
+    from app.services.holdings_service import HoldingsService
+    from app.utils.reporting import reporting_day
+
+    holdings = HoldingsService(db, user_id=1)
+    incomplete = []
+    try:
+        prices = await asyncio.wait_for(holdings.update_all_prices_async(), timeout=300)
+        if prices.get("failed_count") or prices.get("stale_count"):
+            incomplete.append("market prices")
+        status["stale_symbols"] = prices.get("stale_count", 0)
+        status["failed_symbols"] = prices.get("failed_symbols", [])
+        if prices.get("updated_count", 0) > 0:
+            status["last_successful_price_update"] = datetime.utcnow().isoformat()
+    except Exception as exc:
+        db.rollback()
+        incomplete.append("market prices")
+        logger.warning("Price refresh incomplete (%s)", type(exc).__name__)
+
+    connections = holdings.get_trading212_connections()
+    incomplete.extend(holdings.unavailable_trading212_platforms(connections))
+    for account in connections:
         try:
-            # Calculate time to next 5 minute interval (00, 05, 10, 15 ...)
-            now = datetime.utcnow()
-            minutes_to_next = 5 - (now.minute % 5)
-            seconds_to_wait = (minutes_to_next * 60) - now.second
-            
-            # Ensure we don't sleep <= 0 (sanity check)
-            if seconds_to_wait <= 0:
-                 seconds_to_wait = 300
-            
-            logger.info(f"Scheduler: Waiting {seconds_to_wait}s until next 5-minute alignment...")
-            scheduler_status["last_status"] = "waiting"
-            await asyncio.sleep(seconds_to_wait)
+            await asyncio.wait_for(
+                holdings.sync_trading212_investments(
+                    account["api_key_id"], account["api_secret_key"],
+                    account_type=account["account_type"],
+                ),
+                timeout=300,
+            )
+        except Exception as exc:
+            db.rollback()
+            incomplete.append(account["platform"])
+            logger.warning("Incomplete %s refresh (%s)", account["platform"], type(exc).__name__)
 
-            logger.info("Scheduler: Taking aligned net worth snapshot...")
-            scheduler_status["last_status"] = "running"
-            
-            db = SessionLocal()
-            try:
-                # 1. Update all prices first so the snapshot is accurate
-                from app.services.holdings_service import HoldingsService
-                holdings_service = HoldingsService(db, user_id=1)
-                
-                logger.info("Scheduler: Refreshing prices...")
-                # Add timeout to prevent hanging (Increased to 300s)
-                update_result = await asyncio.wait_for(holdings_service.update_all_prices_async(), timeout=300)
-                
-                scheduler_status["stale_symbols"] = update_result.get("stale_count", 0)
-                if update_result.get("updated_count", 0) > 0:
-                    scheduler_status["last_successful_price_update"] = datetime.utcnow().isoformat()
-                
-                # Auto-sync each Trading 212 account independently so an issue in
-                # one connection cannot stop the other account or the snapshot.
-                connections = holdings_service.get_trading212_connections()
-                if not connections:
-                    logger.debug("Scheduler: Skipped T212 sync (no credentials configured)")
-                for connection in connections:
-                    platform = connection['platform']
-                    try:
-                        logger.info(f"Scheduler: Auto-syncing {platform}...")
-                        await asyncio.wait_for(
-                            holdings_service.sync_trading212_investments(
-                                connection['api_key_id'],
-                                connection['api_secret_key'],
-                                account_type=connection['account_type'],
-                            ),
-                            timeout=300,
-                        )
-                        logger.info(f"Scheduler: {platform} sync completed successfully")
-                    except asyncio.TimeoutError:
-                        logger.error(f"Scheduler: {platform} sync timed out")
-                    except Exception as e:
-                        logger.error(f"Scheduler: {platform} auto-sync failed: {e}")
-                
-                # 2. Capture the snapshot with fresh prices
-                service = AnalyticsService(db, user_id=1)
-                service.capture_snapshot()
-                service.capture_daily_snapshot()
-                service.cleanup_history()
-                
-                logger.info("Scheduler: Snapshot completed successfully")
-                scheduler_status["last_run"] = datetime.utcnow().isoformat()
-                scheduler_status["last_status"] = "completed"
-                scheduler_status["last_error"] = None
-                
-            except asyncio.TimeoutError:
-                 logger.error("Scheduler: Price update timed out")
-                 scheduler_status["last_error"] = "Timeout"
-            except Exception as e:
-                 logger.error(f"Scheduler error inner: {e}")
-                 scheduler_status["last_error"] = str(e)
-            finally:
-                db.close()
-                
-        except Exception as e:
-            logger.error(f"Scheduler error outer: {e}")
-            scheduler_status["last_error"] = str(e)
-            await asyncio.sleep(60) # Backoff on error
+    analytics = AnalyticsService(db, user_id=1)
+    analytics.capture_snapshot(scheduled=True, complete=not incomplete)
+    status["last_run"] = datetime.utcnow().isoformat()
+    status["last_status"] = "partial" if incomplete else "completed"
+    status["last_error"] = ("Refresh incomplete · " + ", ".join(incomplete)
+                            + ". Last available values shown.") if incomplete else None
+    last_close = analytics.net_worth_service.last_daily_close(reporting_day())
+    status["last_daily_close"] = last_close.isoformat() if last_close else None
+    logger.info("Scheduled valuation %s. Last previous close %s. Missing sources %s.",
+                status["last_status"], status["last_daily_close"], ", ".join(incomplete) or "none")
 
-@app.get("/scheduler/status")
+    # Retention is independent of the financial result.
+    try:
+        analytics.cleanup_history()
+    except Exception as exc:
+        db.rollback()
+        logger.warning("History retention postponed (%s)", type(exc).__name__)
+
+
+async def run_scheduler():
+    """Take a valuation every five minutes, aligned to the clock."""
+    while True:
+        now = datetime.utcnow()
+        await asyncio.sleep((5 - now.minute % 5) * 60 - now.second)
+        scheduler_status["last_status"] = "running"
+        try:
+            with SessionLocal() as db:
+                await refresh_and_capture(db, scheduler_status)
+        except Exception as exc:
+            logger.error("Scheduled refresh failed (%s)", type(exc).__name__)
+            scheduler_status["last_status"] = "failed"
+            scheduler_status["last_error"] = "Refresh failed. Last available values shown."
+
+
+@app.get("/scheduler/status", dependencies=[Depends(get_current_user_id)])
 def get_scheduler_status():
     """Check the health and status of the background price update scheduler"""
     return scheduler_status
@@ -220,10 +231,11 @@ async def startup_event():
             logger.info("Startup: Default user seeded successfully.")
         db.close()
     except Exception as e:
-        logger.error(f"Startup: Failed to seed user: {e}")
+        logger.error("Startup: Failed to seed user (%s)", type(e).__name__)
 
     # 2. Start Scheduler only for an explicitly enabled non-local runtime.
     if settings.ENABLE_SCHEDULER and not _is_local_runtime:
-        asyncio.create_task(run_scheduler())
+        logger.info("WORTH scheduler enabled, five-minute interval")
+        app.state.scheduler_task = asyncio.create_task(run_scheduler())
     else:
         logger.info("Startup: Scheduler disabled for this runtime.")

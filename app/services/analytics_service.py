@@ -1,9 +1,10 @@
 from sqlalchemy.orm import Session
-from sqlalchemy import and_
+from app.services.portfolio_returns import FORWARD_START, closing_portfolio_value, portfolio_value
+from app.utils.reporting import uk_time
 from app.models import NetWorthSnapshot, DailyNetWorthSnapshot
 from app.services.net_worth_service import NetWorthService
-from datetime import datetime, timedelta
-from typing import List, Dict, Any
+from datetime import datetime, timedelta, timezone
+from typing import List, Dict, Any, Optional
 import logging
 
 logger = logging.getLogger(__name__)
@@ -14,59 +15,49 @@ class AnalyticsService:
         self.user_id = user_id
         self.net_worth_service = NetWorthService(db, user_id)
 
-    def capture_snapshot(self) -> NetWorthSnapshot:
+    def capture_snapshot(
+        self, *, scheduled: bool = False, complete: bool = True,
+        timestamp: Optional[datetime] = None,
+    ) -> NetWorthSnapshot:
+        """Take one valuation for the graph, close and monthly boundary.
+
+        Only complete scheduled refreshes can set the close. Six opportunities
+        in the final half-hour tolerate short outages without quietly taking an
+        afternoon or following-day price as the day's close.
         """
-        Capture current net worth and platform breakdown for historical tracking.
-        Should be called every 15 minutes by a scheduler.
-        """
-        # Calculate current net worth and platform breakdown
-        platform_totals = self.net_worth_service.calculate_platform_totals()
-        current_net_worth = sum(platform_totals.values())
-        
-        # Store historical data point
+        totals = self.net_worth_service.calculate_platform_totals()
+        observed = timestamp or datetime.utcnow()
+        if observed.tzinfo is not None:
+            observed = observed.astimezone(timezone.utc).replace(tzinfo=None)
+        local_time = uk_time(observed)
+        today = local_time.date()
         snapshot = NetWorthSnapshot(
-            user_id=self.user_id,
-            timestamp=datetime.utcnow(),
-            total_amount=current_net_worth,
-            assets_breakdown=platform_totals
+            user_id=self.user_id, timestamp=observed,
+            total_amount=sum(totals.values()), assets_breakdown=totals,
         )
-        
         self.db.add(snapshot)
+        if scheduled:
+            if today >= FORWARD_START:
+                self.net_worth_service.save_monthly_opening(today)
+            before_cutover = today < FORWARD_START - timedelta(days=1)
+            if complete and (
+                portfolio_value(totals) if before_cutover
+                else closing_portfolio_value(today, observed, snapshot.total_amount, totals)
+            ) is not None:
+                self._save_daily_snapshot(snapshot, today)
         self.db.commit()
-        self.db.refresh(snapshot)
-        
         return snapshot
 
-    def capture_daily_snapshot(self):
-        """
-        Upsert a daily net worth record for today.
-        Called on every scheduler run — creates if missing, updates if exists.
-        This ensures the daily table always has the latest value for today.
-        """
-        today = datetime.utcnow().date()
-        platform_totals = self.net_worth_service.calculate_platform_totals()
-        current_net_worth = sum(platform_totals.values())
-        
-        existing = self.db.query(DailyNetWorthSnapshot).filter(
-            DailyNetWorthSnapshot.user_id == self.user_id,
-            DailyNetWorthSnapshot.snapshot_date == today
-        ).first()
-        
-        if existing:
-            existing.total_amount = current_net_worth
-            existing.assets_breakdown = platform_totals
-            logger.info(f"Daily snapshot updated for {today}: £{current_net_worth:,.0f}")
-        else:
-            snapshot = DailyNetWorthSnapshot(
-                user_id=self.user_id,
-                snapshot_date=today,
-                total_amount=current_net_worth,
-                assets_breakdown=platform_totals
-            )
-            self.db.add(snapshot)
-            logger.info(f"Daily snapshot created for {today}: £{current_net_worth:,.0f}")
-        
-        self.db.commit()
+    def _save_daily_snapshot(self, snapshot, today):
+        daily = self.db.query(DailyNetWorthSnapshot).filter_by(
+            user_id=self.user_id, snapshot_date=today,
+        ).with_for_update().first()
+        if daily is None:
+            daily = DailyNetWorthSnapshot(user_id=self.user_id, snapshot_date=today)
+            self.db.add(daily)
+        daily.total_amount = snapshot.total_amount
+        daily.assets_breakdown = snapshot.assets_breakdown
+        daily.created_at = snapshot.timestamp
 
     def sample_data_by_interval(self, data_list: List[NetWorthSnapshot], hours: int) -> List[NetWorthSnapshot]:
         """Sample historical data to get roughly one point per interval"""
@@ -91,7 +82,7 @@ class AnalyticsService:
     def cleanup_history(self):
         """
         Clean up old high-frequency data based on tiered retention policy.
-        - < 24h: Keep all (15 min intervals)
+        - < 24h: Keep all (5 min intervals)
         - 24h - 7d: Keep 6h intervals
         - > 7d: Keep 12h intervals
         """
