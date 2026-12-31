@@ -10,6 +10,14 @@ This is a personal, single-owner FastAPI service. The Next.js web app authentica
 4. For a missing return, inspect each period's reasons and the preceding close. Check timestamps in UK time, per-account values, the sum against the total and dated flows. A missing return can coexist with a known pound result. Never create a closing value from a later quote.
 5. A 401 at the browser proxy usually needs web sign-in. For an authenticated request rejected upstream, compare Render's API token configuration across services without logging it. A 409 on a balance means reload before submitting again. Check existing Activity entries before retrying a submission.
 
+## Release on 31 December 2026
+
+The WORTH release added the two tables in [the migration](migrations/20261231_worth.sql), deployed API `ef1f4e6c` and web `e9d8dae4`, then installed iOS `6babab18` (2.0 build 3). The previous code revisions were `861803e1`, `44b36c84` and `2cc68238` respectively. The first API build `f1900733` lacked the Linux HTML cleaner and failed at import. Avoid that revision for rollback. Documentation-only commits may follow the live revisions.
+
+The 17:05 UTC cycle completed with both Trading 212 feeds and no missing prices. It was an intraday observation. Verify the 31 December closing observation after midnight UK time. The five-minute job schedules quotes and Trading 212. Wallet quantities update separately through connection or an explicit wallet sync. Manual broker quantities, order cash, dated Tracker entries and bank balances still require owner reconciliation. No historical recalculation or preview database import was part of the release.
+
+Run `.venv/bin/python ops/check_worth.py 2027` from this directory against the configured Neon database. The [checker](ops/check_worth.py) uses a read-only transaction, avoids application startup, and never prints amounts or credentials. It checks daily boundaries, monthly opening cache agreement, recent observations, contribution links, gross investment totals and cash consistency. A missing cache row can be transient. A missing or invalid opening after the boundary, conflicting cache, incomplete coverage or stale observation needs investigation. A confirmed bank split must match combined Cash. An unconfirmed split is informational. An all-clear cannot verify external statements, actual share fills or events missing in both ledgers.
+
 ## Source map
 
 | Path | Responsibility |
