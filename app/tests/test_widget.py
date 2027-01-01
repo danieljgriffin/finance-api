@@ -52,7 +52,7 @@ def get(client):
     return result.json()
 
 
-def test_three_windows_use_distinct_openings_and_chain_the_same_flows(client, db, monkeypatch, test_user_id):
+def test_monday_resets_week_to_date_and_preserves_rolling_windows(client, db, monkeypatch, test_user_id):
     day = date(2027, 2, 8)
     prepare(db, monkeypatch, day, 1980)
     for age, value in enumerate([2200, 2200, 2200, 2200, 2200, 1100, 1000, 800], 1):
@@ -65,6 +65,7 @@ def test_three_windows_use_distinct_openings_and_chain_the_same_flows(client, db
     assert result["net_worth"] == 2280 and result["portfolio"] == 1980
     assert result["day"]["points"] == pytest.approx([0, -10])
     assert result["day"]["amount"] == -220
+    assert result["week_to_date"] == result["day"]
     assert result["week"]["amount"] == -120
     assert result["week"]["percent"] == pytest.approx(-1)
     assert result["week"]["points"] == pytest.approx([0, 10, 10, 10, 10, 10, 10, -1])
@@ -81,6 +82,86 @@ def test_three_windows_use_distinct_openings_and_chain_the_same_flows(client, db
     assert db.query(PortfolioCashFlow).count() == 1
 
 
+def test_week_to_date_compounds_from_sunday_close_and_excludes_funding(client, db, monkeypatch, test_user_id):
+    wednesday = date(2027, 2, 10)
+    prepare(db, monkeypatch, wednesday, 1880)
+    close(db, date(2027, 2, 7), 1000)
+    movement(db, date(2027, 2, 7), 200)  # Already included in the opening.
+    close(db, date(2027, 2, 8), 1100)
+    movement(db, date(2027, 2, 9), 1100)
+    close(db, date(2027, 2, 9), 2200)
+    movement(db, wednesday, 100, "withdrawal")
+    db.commit()
+    result = get(client)
+    assert result["day"]["amount"] == -220
+    week = result["week_to_date"]
+    assert week["amount"] == -120
+    assert week["percent"] == pytest.approx(-1)
+    assert week["point_dates"] == ["2027-02-07", "2027-02-08", "2027-02-09", "2027-02-10"]
+    assert week["points"] == pytest.approx([0, 10, 10, -1])
+    assert week["status"] == "estimated" and "dated_flows" in week["reasons"]
+
+
+def test_sunday_includes_seven_days_until_first_uk_monday_capture(client, db, monkeypatch, test_user_id):
+    sunday = date(2027, 7, 4)
+    prepare(db, monkeypatch, sunday, 107, "2027-07-04T22:55:00Z")
+    for age in range(1, 8):
+        close(db, sunday - age * ONE_DAY, 107 - age)
+    db.commit()
+    result = get(client)
+    week = result["week_to_date"]
+    assert week == result["week"]
+    assert week["points"] == pytest.approx(range(8))
+    assert week["point_dates"][0] == "2027-06-27"
+    assert week["point_dates"][-1] == "2027-07-04"
+    monkeypatch.setattr("app.services.widget_service.reporting_day", lambda: sunday + ONE_DAY)
+    stale = get(client)
+    assert stale["stale"] and "stale_valuation" in stale["week_to_date"]["reasons"]
+    assert stale["week_to_date"]["point_dates"] == week["point_dates"]
+
+
+def test_uk_monday_starts_on_sunday_utc_in_summer(client, db, monkeypatch, test_user_id):
+    monday = date(2027, 7, 5)
+    prepare(db, monkeypatch, monday, 108, "2027-07-04T23:05:00Z")
+    close(db, monday - ONE_DAY, 100)
+    db.commit()
+    result = get(client)
+    assert result["week_to_date"] == result["day"]
+    assert result["week_to_date"]["point_dates"] == ["2027-07-04", "2027-07-05"]
+    assert result["week_to_date"]["points"] == pytest.approx([0, 8])
+
+
+def test_week_crossing_cutover_keeps_legacy_warning_until_monday(client, db, monkeypatch, test_user_id):
+    day = date(2027, 1, 1)
+    prepare(db, monkeypatch, day, 105)
+    for age in range(1, 6):
+        close(db, day - age * ONE_DAY, 105 - age)
+    db.commit()
+    result = get(client)
+    assert result["day"]["status"] == "available"
+    week = result["week_to_date"]
+    assert week["status"] == "estimated" and "legacy_daily" in week["reasons"]
+    assert week["point_dates"][0] == "2026-12-27"
+    assert week["points"] == pytest.approx(range(6))
+
+
+@pytest.mark.parametrize("opening", ["missing", "outside_close_window"])
+def test_invalid_sunday_does_not_fall_back_to_rolling_week(client, db, monkeypatch, test_user_id, opening):
+    day = date(2027, 2, 10)
+    prepare(db, monkeypatch, day, 110)
+    for age in [1, 2, 4, 5, 6, 7, 8]:
+        close(db, day - age * ONE_DAY, 100)
+    if opening == "outside_close_window":
+        close(db, day - 3 * ONE_DAY, 100, at=datetime(2027, 2, 7, 11, 30))
+    db.commit()
+    result = get(client)
+    assert result["day"]["amount"] == result["week"]["amount"] == 10
+    week = result["week_to_date"]
+    assert week["status"] == "unavailable" and "missing_opening" in week["reasons"]
+    assert week["amount"] is week["percent"] is None
+    assert week["points"] == week["point_dates"] == []
+
+
 def test_same_day_pending_order_does_not_appear_as_loss(client, db, monkeypatch, test_user_id):
     day = date(2026, 12, 31)
     # A small gain and a balance check before the deposit are insufficient.
@@ -93,7 +174,7 @@ def test_same_day_pending_order_does_not_appear_as_loss(client, db, monkeypatch,
     unconfirmed = get(client)
     assert unconfirmed["previous_week"]["percent"] == 0
     assert "legacy_daily" in unconfirmed["previous_week"]["reasons"]
-    for key in ("day", "week"):
+    for key in ("day", "week", "week_to_date"):
         result = unconfirmed[key]
         assert result["amount"] is result["percent"] is None
         assert result["points"] == [] and "unverified_flow" in result["reasons"]
@@ -102,7 +183,7 @@ def test_same_day_pending_order_does_not_appear_as_loss(client, db, monkeypatch,
     cash.cash_balance = 1880
     cash.last_updated = datetime(2026, 12, 31, 16, 45)
     db.commit()
-    for key in ("day", "week"):
+    for key in ("day", "week", "week_to_date"):
         result = get(client)[key]
         assert result["amount"] == -20
         assert result["percent"] == pytest.approx(-20 / 1900 * 100)

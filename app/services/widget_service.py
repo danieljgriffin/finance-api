@@ -103,7 +103,7 @@ def _needs_reconciliation(events, end, previous, current, latest_cash):
 
 
 def widget_summary(db: Session, user_id: int, scheduler: dict) -> dict:
-    """Value the capture day and seven UK dates, plus a separate completed week."""
+    """Report UK day and Monday-to-date returns, retaining older rolling windows."""
     snapshot = db.query(NetWorthSnapshot).filter_by(user_id=user_id).order_by(
         NetWorthSnapshot.timestamp.desc(), NetWorthSnapshot.id.desc(),
     ).first()
@@ -123,6 +123,9 @@ def widget_summary(db: Session, user_id: int, scheduler: dict) -> dict:
     partial_refresh = bool(scheduler.get("last_error"))
     stale = (partial_refresh or end != today or last_refresh is None
              or now - min(captured, last_refresh) > timedelta(minutes=15))
+    # Use the London date of the valuation, even when the first reading after
+    # midnight has not arrived yet. _summary uses Sunday's close as the opening.
+    monday = end - end.weekday() * ONE_DAY
     first = end - 7 * ONE_DAY
     # After midnight do not label new holdings or bank changes as yesterday's.
     if end != today:
@@ -172,14 +175,25 @@ def widget_summary(db: Session, user_id: int, scheduler: dict) -> dict:
         cash = {c.platform: c for c in db.query(PlatformCash).filter_by(user_id=user_id)}
         if _needs_reconciliation(events, end, previous, totals, cash):
             warnings.append("unverified_flow")
+    day = _summary(end, end, values, flows, warnings)
+    rolling = _summary(first + ONE_DAY, end, values, flows, warnings)
+    if monday == end:
+        week_to_date = day
+    elif monday == first + ONE_DAY:  # Sunday, the two windows coincide.
+        week_to_date = rolling
+    else:
+        week_to_date = _summary(monday, end, values, flows, warnings)
     return {
         "as_of": captured.isoformat(timespec="seconds").replace("+00:00", "Z"),
         "stale": stale,
         "frozen": False,
         "net_worth": round(net_worth, 2),
         "portfolio": round(current, 2),
-        "day": _summary(end, end, values, flows, warnings),
-        "week": _summary(first + ONE_DAY, end, values, flows, warnings),
+        "day": day,
+        "week_to_date": week_to_date,
+        # Clients through 2.5 label these as seven-day windows. Do not silently
+        # change their meaning during an in-place iPhone update or rollback.
+        "week": rolling,
         "previous_week": _summary(first, end - ONE_DAY, values, flows, []),
         "previous_week_end": end - ONE_DAY,
     }
